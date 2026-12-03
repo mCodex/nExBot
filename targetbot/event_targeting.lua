@@ -173,10 +173,14 @@ local PATH_PARAMS = {
 
 -- STATE MANAGEMENT
 
--- Clear all EventTargeting state (called when TargetBot is disabled)
+-- Load the queue through g_resources because the client dofile wrapper may discard its return value.
+local queuePath = nExBot.paths.core .. "/containers/queue.lua"
+local Queue = assert(load(g_resources.readFileContents(queuePath), queuePath))()
+local pendingCreatures = Queue.new(math.huge)
 local visibleMonsters
 
 function EventTargeting.clearState()
+  pendingCreatures:clear()
   -- Clear target state
   targetState.currentTarget = nil
   targetState.currentTargetId = nil
@@ -1219,33 +1223,30 @@ end
 
 -- Debounce helper
 local lastProcessTime = 0
-local pendingCreatures = {}
 
 local function debouncedProcess()
-  -- CRITICAL: Do not process if TargetBot is disabled
-  if TargetBot and TargetBot.isOn and not TargetBot.isOn() then
-    pendingCreatures = {}  -- Clear queue when disabled
-    return
-  end
-  
   if now - lastProcessTime < CONST.DEBOUNCE_INTERVAL then
     return
   end
   lastProcessTime = now
   
   -- Process up to MAX_PROCESS_PER_TICK creatures
-  local processed = 0
-  while #pendingCreatures > 0 and processed < CONST.MAX_PROCESS_PER_TICK do
-    local creature = table.remove(pendingCreatures, 1)
-    if creature and not creature:isDead() then
+  local examined = 0
+  while pendingCreatures.size > 0 and examined < CONST.MAX_PROCESS_PER_TICK do
+    local creature = pendingCreatures:dequeue()
+    examined = examined + 1
+    if not creature:isDead() then
       EventTargeting.TargetAcquisition.processCreature(creature)
-      processed = processed + 1
     end
   end
 end
 
 -- Register EventBus handlers
 if EventBus then
+  EventBus.on("player:z_change", function()
+    pendingCreatures:clear()
+  end, 5)
+
   -- Z-CHANGE: Refresh live counts and scan on new floor
   EventBus.on("player:z_change_settled", function()
     if TargetBot and TargetBot.isOn and not TargetBot.isOn() then return end
@@ -1343,7 +1344,7 @@ if EventBus then
       end
     else
       -- Queue for batch processing
-      table.insert(pendingCreatures, creature)
+      pendingCreatures:enqueue(creature)
     end
   end, 30)  -- High priority
   
@@ -1435,7 +1436,7 @@ if EventBus then
     -- FLOOR CHANGE OPTIMIZATION: On z-change, old-floor creatures are irrelevant.
     -- The 100ms macro will repopulate with new-floor creatures.
     if newPos and oldPos and newPos.z ~= oldPos.z then return end
-    
+
     -- Same-floor move: invalidate path caches
     for id, entry in pairs(creatureCache.entries) do
       entry.path = nil
@@ -1496,7 +1497,7 @@ if EventBus then
       targetState.currentTarget = nil
       targetState.currentTargetId = nil
       targetState.combatActive = false
-      pendingCreatures = {}
+      pendingCreatures:clear()
       
       if EventTargeting.DEBUG then
         print("[EventTargeting] Reset on relogin")
@@ -1536,7 +1537,7 @@ local function scanVisibleMonsters()
           local entry = creatureCache.entries[id]
           if not entry or (currentTime - (entry.lastSeen or 0)) > 500 then
             -- Queue for processing
-            table.insert(pendingCreatures, creature)
+            pendingCreatures:enqueue(creature)
             processedCount = processedCount + 1
             if processedCount >= 8 then break end  -- Process more per scan
           end
@@ -1570,7 +1571,7 @@ local function scanVisibleMonsters()
           local entry = creatureCache.entries[id]
           if not entry or (currentTime - (entry.lastSeen or 0)) > 500 then
             -- Queue for processing
-            table.insert(pendingCreatures, creature)
+            pendingCreatures:enqueue(creature)
             processedCount = processedCount + 1
             if processedCount >= 8 then break end
           end
@@ -1590,8 +1591,8 @@ EventTargeting.scanVisibleMonsters = scanVisibleMonsters
 -- Fast macro for processing queued creatures and combat checks
 -- PERFORMANCE: Runs at 100ms (EventBus handles real-time creature detection)
 macro(100, function()
-  -- Skip if TargetBot is off
   if TargetBot and TargetBot.isOn and not TargetBot.isOn() then
+    if pendingCreatures.size > 0 then pendingCreatures:clear() end
     return
   end
 
