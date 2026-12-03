@@ -18,6 +18,10 @@ jobs:
         include:
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
           - runner: windows-2025
             target: x86_64-pc-windows-msvc
           - runner: macos-15
@@ -30,12 +34,43 @@ jobs:
         working-directory: rust
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-      - run: rustup show
+      - run: rustup target add ${{ matrix.target }}
+      - name: Set up musl linker
+        if: endsWith(matrix.target, '-musl')
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          target_key=${TARGET//-/_}
+          echo "CC_$target_key=musl-gcc" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_${target_key^^}_LINKER=musl-gcc" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
       - run: cargo test --locked --workspace --target ${{ matrix.target }}
       - run: cargo build --locked --release --workspace --target ${{ matrix.target }}
       - run: cargo build --locked --profile balanced -p nexbot-engine --target ${{ matrix.target }}
+      - name: Smoke-test release binaries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          suffix=
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          for binary in nexbot-engine nexbot-bootstrap; do
+            path="target/$TARGET/release/$binary$suffix"
+            "$path" --version
+            wc -c "$path"
+            if [[ "$TARGET" == *-musl ]]; then
+              headers=$(readelf --program-headers "$path")
+              if [[ "$headers" == *INTERP* ]]; then
+                echo "$path requires a dynamic loader" >&2
+                exit 1
+              fi
+            fi
+          done
+          "target/$TARGET/release/nexbot-engine$suffix" replay apps/nexbot-engine/tests/fixtures/tactical.jsonl
       - name: Check Windows startup task definition
         if: runner.os == 'Windows'
         shell: pwsh

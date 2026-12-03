@@ -35,8 +35,15 @@ pub fn choose_firing_position(
     range: RangeInclusive<u16>,
     candidates: &[Candidate],
 ) -> Option<Position> {
+    choose_firing_candidate(target, range, candidates.iter().copied())
+}
+
+pub(crate) fn choose_firing_candidate(
+    target: Position,
+    range: RangeInclusive<u16>,
+    candidates: impl Iterator<Item = Candidate>,
+) -> Option<Position> {
     candidates
-        .iter()
         .filter(|candidate| {
             candidate.obstruction == Obstruction::Clear
                 && candidate.sight

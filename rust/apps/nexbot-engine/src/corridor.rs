@@ -2,6 +2,10 @@ use std::borrow::Cow;
 
 use serde::Deserialize;
 
+const MAX_SIDE: usize = 33;
+const MAX_TILES: usize = MAX_SIDE * MAX_SIDE;
+const MAX_PADDED_TILES: usize = (MAX_SIDE + 2) * (MAX_SIDE + 2);
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Map<'a> {
@@ -45,7 +49,8 @@ fn shortest_path(tiles: &[u8], width: usize, start: usize, goal: usize) -> Vec<u
     let height = tiles.len() / width;
     let stride = width + 2;
     // A wall border keeps every neighbor of a queued cell inside the buffer.
-    let mut cells = vec![b'0'; stride * (height + 2)];
+    let mut padded_cells = [b'0'; MAX_PADDED_TILES];
+    let cells = &mut padded_cells[..stride * (height + 2)];
     for (y, row) in tiles.chunks_exact(width).enumerate() {
         let first = (y + 1) * stride + 1;
         cells[first..first + width].copy_from_slice(row);
@@ -56,11 +61,13 @@ fn shortest_path(tiles: &[u8], width: usize, start: usize, goal: usize) -> Vec<u
     if cells[start] == b'1' {
         cells[start] = 8;
     }
-    let mut queue = Vec::with_capacity(tiles.len());
-    queue.push(start);
+    let mut queue = [0_u16; MAX_TILES];
+    queue[0] = start as u16;
     let mut head = 0;
-    while head < queue.len() {
-        let current = queue[head];
+    let mut tail = 1;
+
+    while head < tail {
+        let current = usize::from(queue[head]);
         head += 1;
         let north = current - stride;
         let south = current + stride;
@@ -87,9 +94,10 @@ fn shortest_path(tiles: &[u8], width: usize, start: usize, goal: usize) -> Vec<u
             }
             cells[next] = direction as u8;
             if next == goal {
-                return reconstruct_path(&cells, stride, start, goal);
+                return reconstruct_path(cells, stride, start, goal);
             }
-            queue.push(next);
+            queue[tail] = next as u16;
+            tail += 1;
         }
     }
     Vec::new()
@@ -97,8 +105,8 @@ fn shortest_path(tiles: &[u8], width: usize, start: usize, goal: usize) -> Vec<u
 
 pub(crate) fn decide<'de>(input: impl serde::Deserializer<'de>) -> Option<serde_json::Value> {
     let map: Map<'_> = Deserialize::deserialize(input).ok()?;
-    if !(1..=33).contains(&map.width)
-        || !(1..=33).contains(&map.height)
+    if !(1..=MAX_SIDE).contains(&map.width)
+        || !(1..=MAX_SIDE).contains(&map.height)
         || map.tiles.len() != map.width * map.height
         || map.start >= map.tiles.len()
         || map.goal >= map.tiles.len()
@@ -117,7 +125,17 @@ pub(crate) fn decide<'de>(input: impl serde::Deserializer<'de>) -> Option<serde_
 
 #[cfg(test)]
 mod tests {
-    use super::shortest_path;
+    use super::{MAX_SIDE, MAX_TILES, shortest_path};
+
+    #[test]
+    fn searches_the_full_map_when_the_goal_is_isolated() {
+        let goal = MAX_TILES - 1;
+        let mut tiles = [b'1'; MAX_TILES];
+        tiles[goal - 1] = b'0';
+        tiles[goal - MAX_SIDE] = b'0';
+
+        assert!(shortest_path(&tiles, MAX_SIDE, 0, goal).is_empty());
+    }
 
     #[test]
     fn goes_around_wall_using_the_corridor() {

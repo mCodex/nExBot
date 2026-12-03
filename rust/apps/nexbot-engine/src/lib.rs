@@ -431,15 +431,21 @@ impl Session {
                     return Err(SessionError::InvalidFrame);
                 }
                 self.loot_total.record(nonempty);
-                if self.loot_by_monster.len() < 64 || self.loot_by_monster.contains_key(&monster) {
-                    self.loot_by_monster
-                        .entry(monster.clone())
-                        .or_default()
-                        .record(nonempty);
-                }
+                let monster_total = if let Some(total) = self.loot_by_monster.get_mut(&monster) {
+                    total.record(nonempty);
+                    Some(*total)
+                } else if self.loot_by_monster.len() < 64 {
+                    let mut total = LootTotals::default();
+                    total.record(nonempty);
+                    self.loot_by_monster.insert(monster.clone(), total);
+                    Some(total)
+                } else {
+                    None
+                };
+
                 Ok(Some(ServerFrame::LootSummary {
                     total: self.loot_total,
-                    monster_total: self.loot_by_monster.get(&monster).copied(),
+                    monster_total,
                     monster,
                 }))
             }
@@ -460,25 +466,23 @@ impl Session {
                 selected,
                 positions,
             } => {
-                use navigation::{Candidate, Obstruction, choose_firing_position};
+                use navigation::{Candidate, Obstruction, choose_firing_candidate};
 
                 self.advance(sequence)?;
                 self.position.ok_or(SessionError::Sequence)?;
                 if target.z > 15 || min > max || positions.len() > 32 {
                     return Err(SessionError::InvalidFrame);
                 }
-                let candidates: Vec<_> = positions
-                    .into_iter()
-                    .map(|(position, cost)| Candidate {
-                        position,
-                        cost,
-                        obstruction: Obstruction::Clear,
-                        sight: true,
-                    })
-                    .collect();
+                let candidates = positions.into_iter().map(|(position, cost)| Candidate {
+                    position,
+                    cost,
+                    obstruction: Obstruction::Clear,
+                    sight: true,
+                });
+
                 Ok(Some(ServerFrame::FiringComparison {
                     observation: sequence,
-                    matches: choose_firing_position(target, min..=max, &candidates)
+                    matches: choose_firing_candidate(target, min..=max, candidates)
                         == Some(selected),
                 }))
             }
