@@ -207,4 +207,22 @@ describe("TargetReachability", function()
     assert.same({ 5 }, result.path)
     assert.same(pos(101, 101), result.attackPosition)
   end)
+
+  it("shares an alternative search tree within a ranking pass", function()
+    local searches = 0
+    _G.PathUtils = {findEveryPath = function()
+      searches = searches + 1
+      return {["101,101,7"] = {3, 1, 5, "100,100,7"}}
+    end}
+    local searchTrees = {}
+    for id = 1, 2 do
+      local target = creature(id, 104, 99 + id)
+      shots[key(player.position) .. ">" .. key(target.position)] = false
+      local result = service.evaluate(target, {
+        mode = "ranged", minDistance = 2, maxDistance = 4, searchTrees = searchTrees,
+      })
+      assert.same({5}, result.path)
+    end
+    assert.equals(1, searches)
+  end)
 end)

@@ -883,7 +883,7 @@ end
 -- Only recalculates when cache is dirty (events occurred)
 
 -- Process a single candidate creature for targeting
-local function processCandidate(creature, pos, isCurrentTarget)
+local function processCandidate(creature, pos, isCurrentTarget, searchTrees)
   if not creature or creature:isDead() or not targetPathfinding.isTargetableCreature(creature) then return nil, nil end
   local cpos = creature:getPosition()
   if not cpos then return nil, nil end
@@ -899,6 +899,7 @@ local function processCandidate(creature, pos, isCurrentTarget)
     source = isCurrentTarget and "current_candidate" or "candidate",
     mode = mode,
     config = config,
+    searchTrees = searchTrees,
     minDistance = mode == "ranged" and 1 or 1,
     maxDistance = mode == "ranged" and ((config and config.distance) or 7) or 1,
   })
@@ -977,6 +978,7 @@ recalculateBestTarget = function()
   -- This prevents the "leaving monsters behind" issue
   local currentTargetParams = nil
   local currentTargetPath = nil
+  local searchTrees = {}
   
   for i = 1, #creatures do
     local creature = creatures[i]
@@ -991,7 +993,7 @@ recalculateBestTarget = function()
         
         -- Calculate path and params (pass isCurrentTarget for enhanced path finding)
         local dist = math.max(math.abs(cpos.x - pos.x), math.abs(cpos.y - pos.y))
-        local params, path, configured = processCandidate(creature, pos, isCurrentTarget)
+        local params, path, configured = processCandidate(creature, pos, isCurrentTarget, searchTrees)
         
         -- Current and new targets share the same authoritative validation.
         if path and params and params.config then

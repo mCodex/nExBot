@@ -28,34 +28,17 @@ local function finish(run, reason)
   end
 end
 
-local function enqueueItem(node, item, slot)
-  if item:isContainer() then
-    local job = {node = node, item = item, slot = slot, page = firstIndex(node.container)}
-    node.items[#node.items + 1] = job
-    node.queue:enqueue(job)
-  end
+local function enqueueItem(node, item, slot, page)
+  local job = {node = node, item = item, slot = slot, page = page}
+  node.items[#node.items + 1] = job
+  node.queue:enqueue(job)
 end
 
 local function findJob(node, item)
   -- Separate Lua userdata can refer to the same native item. Compare with __eq.
   for _, job in ipairs(node.items) do
-    if job.item == item then return job end
+    if not job.removed and job.item == item then return job end
   end
-end
-
-local function nextPage(container, node, page, capacity)
-  local size = container:getSize()
-  if size == 0 or page >= size then return end
-  local nextIndex = page + capacity
-  if nExBotRuntime and nExBotRuntime.decide then
-    local decision = nExBotRuntime.decide("reopen_page", {
-      page = page, capacity = capacity, size = size,
-      continuation_visited = node.pages[nextIndex] == true, first_visited = node.pages[0] == true,
-    })
-    if decision then return decision.page end
-  end
-  if nextIndex >= size then nextIndex = 0 end
-  if not node.pages[nextIndex] then return nextIndex end
 end
 
 local function scan(run, container, node, purse)
@@ -68,22 +51,12 @@ local function scan(run, container, node, purse)
   run.nodes[container:getId()] = node
   local page = firstIndex(container)
   node.pages[page] = true
-  for slot, item in ipairs(container:getItems()) do enqueueItem(node, item, slot) end
+  for slot, item in ipairs(container:getItems()) do
+    if item:isContainer() then enqueueItem(node, item, slot, page) end
+  end
 
   if container.hasPages and container:hasPages() then
-    local capacity = container:getCapacity()
-    if capacity > 0 then
-      local nextIndex = nextPage(container, node, page, capacity)
-      if nextIndex then
-        if g_game.seekInContainer then
-          run.pages:enqueue({node = node, target = nextIndex})
-        else
-          run.failed = run.failed + 1
-        end
-      end
-    elseif container:getSize() > 0 then
-      run.failed = run.failed + 1
-    end
+    run.pages:enqueue({node = node, seek = true})
   end
 end
 
@@ -93,6 +66,11 @@ local function resolveItem(job)
   if g_game.getContainer(parent:getId()) ~= parent or firstIndex(parent) ~= job.page then return end
   -- An inventory update may shift two identical backpacks into different slots.
   if parent:getItem(job.slot - 1) == job.item then return job.item end
+  local position = job.item.getPosition and job.item:getPosition()
+  if position and position.z ~= nil and position.z ~= job.slot - 1 then
+    local item = parent:getItem(position.z)
+    if item == job.item then return item end
+  end
   for _, item in ipairs(parent:getItems()) do
     if item == job.item then return item end
   end
@@ -108,21 +86,21 @@ local function wake(run)
   end)
 end
 
-local function send(run, job, item)
-  local pending = {job = job, sent = g_clock.millis()}
-  run.metrics.requests = run.metrics.requests + 1
-  run.pending = pending
-  run.nextSend = pending.sent + OPEN_INTERVAL
-  if job.target then
-    g_game.seekInContainer(job.node.container:getId(), job.target)
-  else
-    job.sent = true
-    pending.itemId = item:getId()
-    pending.window = g_game.open(item)
-  end
+local function watchAcknowledgement(run)
+  if run.watchScheduled or not run.pending then return end
+  run.watchScheduled = true
+  local delay = run.pending.sent + ACK_TIMEOUT - g_clock.millis()
+  schedule(math.max(1, delay), function()
+    if active ~= run then return end
+    run.watchScheduled = false
+    local pending = run.pending
+    if not pending then return end
+    if g_clock.millis() < pending.sent + ACK_TIMEOUT then
+      watchAcknowledgement(run)
+      return
+    end
 
-  schedule(ACK_TIMEOUT, function()
-    if active ~= run or run.pending ~= pending then return end
+    local job = pending.job
     run.pending = nil
     run.metrics.timeouts = run.metrics.timeouts + 1
     if not job.retried then
@@ -135,47 +113,69 @@ local function send(run, job, item)
   end)
 end
 
-local function nextJob(run)
-  if nExBotRuntime and nExBotRuntime.decide then
-    local queue = nExBotRuntime.decide("reopen_job", {
-      retry = run.retry ~= nil,
-      priority = run.priority.size > 0,
-      visible = run.queue.size > 0,
-      pages = run.pages.size > 0,
-    })
-    if queue == "retry" then return run.retry end
-    if queue == "priority" then return run.priority:dequeue() end
-    if queue == "visible" then return run.queue:dequeue() end
-    if queue == "pages" then return run.pages:dequeue() end
-    if queue == "empty" then return end
+local function send(run, job, item)
+  local pending = {job = job, sent = g_clock.millis()}
+  run.metrics.requests = run.metrics.requests + 1
+  run.pending = pending
+  run.nextSend = pending.sent + OPEN_INTERVAL
+  if job.seek then
+    g_game.seekInContainer(job.node.container:getId(), job.target)
+  else
+    job.sent = true
+    pending.itemId = item:getId()
+    pending.window = g_game.open(item)
   end
-  return run.retry or run.priority:dequeue() or run.queue:dequeue() or run.pages:dequeue()
+  watchAcknowledgement(run)
+end
+
+local function pageTarget(run, job)
+  local node = job.node
+  local parent = node.container
+  if g_game.getContainer(parent:getId()) ~= parent then
+    run.failed = run.failed + 1
+    return
+  end
+
+  local size = parent:getSize()
+  if size == 0 then return end
+
+  local capacity = parent:getCapacity()
+  if capacity <= 0 then
+    run.failed = run.failed + 1
+    return
+  end
+
+  local target = firstIndex(parent) + capacity
+  if target >= size then target = 0 end
+  if node.pages[target] then return end
+  if g_game.seekInContainer then return target end
+  run.failed = run.failed + 1
 end
 
 advance = function(run)
   if run.pending or run.closing then return end
   while true do
     -- Drain visible bags before seeking away from their page.
-    local job = nextJob(run)
+    local job = run.retry or run.priority:dequeue() or run.queue:dequeue() or run.pages:dequeue()
     run.retry = nil
     if not job then
       finish(run)
       return
     end
-    if job.target then
-      local parent = job.node.container
-      if g_game.getContainer(parent:getId()) == parent then
+    if job.seek then
+      job.target = pageTarget(run, job)
+      if job.target then
         send(run, job)
         return
       end
-    else
+    elseif not job.removed then
       local item = resolveItem(job)
       if item then
         send(run, job, item)
         return
       end
+      run.failed = run.failed + 1
     end
-    run.failed = run.failed + 1
   end
 end
 
@@ -184,7 +184,7 @@ function Reopen.onOpen(container, previous)
   local pending = run and run.pending
   if not pending then return end
   local job = pending.job
-  if job.target then
+  if job.seek then
     if job.node.container:getId() ~= container:getId() or firstIndex(container) ~= job.target
         or (previous and previous ~= job.node.container) then return end
     scan(run, container, job.node)
@@ -224,22 +224,32 @@ function Reopen.onAdd(container, item, slot)
   local run = active
   local node = run and run.nodes[container:getId()]
   if node and node.container == container and item:isContainer() and not findJob(node, item) then
-    enqueueItem(node, item, slot + 1)
+    enqueueItem(node, item, slot + 1, firstIndex(container))
   end
 end
 
 function Reopen.onUpdate(container, item, slot, oldItem)
   local run = active
   local node = run and run.nodes[container:getId()]
-  if not node or node.container ~= container or not item:isContainer() then return end
-  if oldItem and oldItem:isContainer() then
-    local job = findJob(node, oldItem)
-    if job and (not job.sent or oldItem:getId() == item:getId()) then
-      job.item, job.slot = item, slot + 1
-      return
-    end
+  if not node or node.container ~= container then return end
+
+  local job = oldItem and oldItem:isContainer() and findJob(node, oldItem)
+  if not item:isContainer() then
+    if job and not job.sent then job.removed = true end
+  elseif job and (not job.sent or oldItem:getId() == item:getId()) then
+    job.item, job.slot = item, slot + 1
+  else
+    Reopen.onAdd(container, item, slot)
   end
-  Reopen.onAdd(container, item, slot)
+end
+
+function Reopen.onRemove(container, item)
+  local run = active
+  local node = run and run.nodes[container:getId()]
+  if node and node.container == container and item:isContainer() then
+    local job = findJob(node, item)
+    if job and not job.sent then job.removed = true end
+  end
 end
 
 function Reopen.isActive()

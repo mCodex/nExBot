@@ -1210,7 +1210,7 @@ function EventTargeting.CombatCoordinator.checkCombatStatus()
   end
   
   -- Combat still active - ensure CaveBot is paused
-  if not targetState.combatActive and EventTargeting.CombatCoordinator.shouldPauseCaveBot() then
+  if not targetState.combatActive then
     EventTargeting.CombatCoordinator.pauseCaveBot()
   end
 end

@@ -187,12 +187,18 @@ local function pathFromNodes(nodes, destination, origin, maxSteps)
   return path
 end
 
-local function findAlternative(pp, cp, profile, noSight)
+local function findAlternative(pp, cp, profile, noSight, searchTrees)
   local nodes
   if PathUtils and type(PathUtils.findEveryPath) == "function" then
-    stats.pathCalls = stats.pathCalls + 1
-    local ok, result = pcall(PathUtils.findEveryPath, pp, profile.maxSteps, profile)
-    if ok and type(result) == "table" then nodes = result end
+    local key = searchTrees and (posKey(pp) .. ":" .. profileKey(profile))
+    local cached = key and searchTrees[key]
+    if cached == nil then
+      stats.pathCalls = stats.pathCalls + 1
+      local ok, result = pcall(PathUtils.findEveryPath, pp, profile.maxSteps, profile)
+      cached = ok and type(result) == "table" and result or false
+      if key then searchTrees[key] = cached end
+    end
+    nodes = cached
   end
 
   local nativePath = g_map and g_map.findPath
@@ -265,7 +271,7 @@ local function findAlternative(pp, cp, profile, noSight)
   return nil, nil, capability, noSight and "no_line_of_sight" or "no_attack_position"
 end
 
-local function findPathToRing(pp, cp, profile)
+local function findPathToRing(pp, cp, profile, searchTrees)
   local noSight = false
   if inAttackRing(pp, cp, profile) then
     if canAttackFrom(pp, cp, pp, profile) then return {}, pp, "already_in_attack_position" end
@@ -292,7 +298,7 @@ local function findPathToRing(pp, cp, profile)
     end
   end
 
-  return findAlternative(pp, cp, profile, noSight)
+  return findAlternative(pp, cp, profile, noSight, searchTrees)
 end
 
 local function prune(tableValue)
@@ -329,14 +335,14 @@ function R.evaluate(creature, context)
   end
 
   stats.evaluations = stats.evaluations + 1
-  local path, attackPosition, capability, failure = findPathToRing(pp, cp, profile)
+  local path, attackPosition, capability, failure = findPathToRing(pp, cp, profile, context.searchTrees)
   local evaluated
   if not path then
     if (failure == "no_attack_position" or failure == "no_line_of_sight") and not profile.ignoreCreatures then
       local optimistic = {}
       for key, value in pairs(profile) do optimistic[key] = value end
       optimistic.ignoreCreatures = true
-      local probe = findPathToRing(pp, cp, optimistic)
+      local probe = findPathToRing(pp, cp, optimistic, context.searchTrees)
       if probe then failure = "creature_blocked" end
     end
     evaluated = result(id, pp, cp, profile, false, failure, nil, capability)

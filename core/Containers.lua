@@ -42,7 +42,7 @@ local deepClone = nExBot.Shared.deepClone
 local _configData = nil
 local _saveTimer = nil
 local usingCharacterDB = false
-local pendingOptions = {}
+local pendingOptions
 
 local function characterDBReady()
     return CharacterDB and CharacterDB.isReady and CharacterDB.isReady()
@@ -73,11 +73,11 @@ local function initConfig()
             cfg._migrated = true
             CharacterDB.setModule("containers", cfg)
         end
-        if next(pendingOptions) then
+        if pendingOptions then
             for key, value in pairs(pendingOptions) do
                 cfg[key] = value
             end
-            pendingOptions = {}
+            pendingOptions = nil
             CharacterDB.setModule("containers", cfg)
             CharacterDB.save()
         end
@@ -131,6 +131,7 @@ local function saveConfig(option)
         if option then CharacterDB.save() end
     elseif option then
         storage[panelName] = _configData
+        pendingOptions = pendingOptions or {}
         pendingOptions[option] = _configData[option]
     end
 end
@@ -612,6 +613,7 @@ if onContainerUpdateItem then
 end
 
 onRemoveItem(function(container, slot, item)
+    if container and item then Reopen.onRemove(container, item) end
     if sortingMacro and (config.sortEnabled or config.forceOpen) and not isLootLocked() then
         sortingMacro:setOn()
     end

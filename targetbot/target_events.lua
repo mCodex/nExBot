@@ -84,7 +84,9 @@ if EventBus then
     if newId ~= lastCombatTargetId then
       if creature then
         if _combatEndPending then removeEvent(_combatEndPending); _combatEndPending = nil end
-        if UnifiedStorage then UnifiedStorage.set("targetbot.combatActive", true) end
+        if UnifiedStorage and UnifiedStorage.get("targetbot.combatActive") ~= true then
+          UnifiedStorage.set("targetbot.combatActive", true)
+        end
         pcall(function() EventBus.emit("targetbot/combat_start", creature, { id = newId, pos = creature:getPosition() }) end)
         lastCombatTargetId = newId
       else

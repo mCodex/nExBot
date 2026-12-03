@@ -58,6 +58,14 @@ fn shortest_path(tiles: &[u8], width: usize, start: usize, goal: usize) -> Vec<u
     let padded = |index: usize| (index / width + 1) * stride + index % width + 1;
     let start = padded(start);
     let goal = padded(goal);
+    // Entering diagonally also requires both adjacent cardinal cells to be clear.
+    let entrances = [goal - stride, goal + 1, goal + stride, goal - 1];
+    if entrances
+        .into_iter()
+        .all(|neighbor| neighbor != start && cells[neighbor] == b'0')
+    {
+        return Vec::new();
+    }
     if cells[start] == b'1' {
         cells[start] = 8;
     }
@@ -128,13 +136,18 @@ mod tests {
     use super::{MAX_SIDE, MAX_TILES, shortest_path};
 
     #[test]
-    fn searches_the_full_map_when_the_goal_is_isolated() {
+    fn rejects_an_isolated_goal_even_with_an_open_diagonal() {
         let goal = MAX_TILES - 1;
         let mut tiles = [b'1'; MAX_TILES];
         tiles[goal - 1] = b'0';
         tiles[goal - MAX_SIDE] = b'0';
 
         assert!(shortest_path(&tiles, MAX_SIDE, 0, goal).is_empty());
+    }
+
+    #[test]
+    fn enters_a_dead_end_from_an_occupied_start() {
+        assert_eq!(shortest_path(b"00100", 5, 1, 2), [1]);
     }
 
     #[test]

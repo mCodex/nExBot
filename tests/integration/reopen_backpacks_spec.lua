@@ -7,10 +7,11 @@ local function client(root, options)
   options = options or {}
   local timers, windows, requests, opened, warnings = {}, {}, {}, {}, {}
   local clock, complete, inFlight = 0, 0, false
-  local openEvent, closeEvent, addEvent, updateEvent, sortTick
+  local openEvent, closeEvent, addEvent, updateEvent, removeEvent, sortTick
   local sidebar = {}
   local noop = function() end
   local function schedule(ms, fn)
+    if options.observeTimer then options.observeTimer(ms) end
     timers[#timers + 1] = {at = clock + ms, fn = fn}
   end
   local function widget()
@@ -26,7 +27,11 @@ local function client(root, options)
     local items = item.pages[page]
     return {
       getId = function() return id end, getName = function() return item.name or "Backpack" end,
-      getContainerItem = function() return item end, getItems = function() return items end,
+      getContainerItem = function() return item end,
+      getItems = function()
+        if options.observeScan then options.observeScan(item) end
+        return items
+      end,
       getItem = function(_, slot) return items[slot + 1] end,
       getFirstIndex = function() return (page - 1) * capacity end,
       hasPages = function() return #item.pages > 1 end, getCapacity = function() return capacity end,
@@ -74,12 +79,13 @@ local function client(root, options)
         windows[id] = c
         opened[#opened + 1] = item
         openEvent(c)
-        if options.afterOpen then options.afterOpen(item, c, addEvent, updateEvent) end
+        if options.afterOpen then options.afterOpen(item, c, addEvent, updateEvent, removeEvent) end
       end)
       return id
     end,
     seekInContainer = function(id, index)
       assert(not inFlight)
+      if options.observeSeek then options.observeSeek(index) end
       if options.dropPage == index then return end
       inFlight = true
       schedule(80, function()
@@ -108,9 +114,12 @@ local function client(root, options)
     getContainerByItem = options.findContainer,
     onContainerOpen = function(fn) openEvent = fn end, onContainerClose = function(fn) closeEvent = fn end,
     onContainerUpdateItem = function(fn) updateEvent = fn end,
-    onAddItem = function(fn) addEvent = fn end, onRemoveItem = noop, onPlayerInventoryChange = noop,
+    onAddItem = function(fn) addEvent = fn end, onRemoveItem = function(fn) removeEvent = fn end,
+    onPlayerInventoryChange = noop,
     onPlayerHealthChange = noop, warn = function(msg) warnings[#warnings + 1] = msg end,
-  }, {__index = _G})
+  }, {__index = function(_, key)
+    if key ~= "next" then return _G[key] end
+  end})
   env.g_resources = {readFileContents = function(path)
     local file = assert(io.open(path))
     local source = file:read("*a")
@@ -237,21 +246,57 @@ describe("Reopen All", function()
     assert.same({root, refreshed, sibling, created, child}, opened)
   end)
 
-  it("sends constant-size page membership and falls back when the native binding does not support it", function()
+  it("opens later pages without crossing the native decision bridge", function()
     local child = bag(2866)
     local root = bag(2854, {{{isContainer = function() return false end}}, {child}})
-    for _, supported in ipairs({true, false}) do
-      local frames = {}
-      local ui, run, _, opened = client(root, {runtime = {decide = function(op, request)
-        if op ~= "reopen_page" then return end
-        frames[#frames + 1] = request
-        if supported then return request.page == 0 and {page = 1} or {} end
-      end}})
-      ui.reopenAll:onClick()
-      assert.equals(1, run())
-      assert.same({root, child}, opened)
-      assert.same({page = 0, capacity = 1, size = 2, first_visited = true, continuation_visited = false}, frames[1])
-    end
+    local calls = 0
+    local ui, run, _, opened = client(root, {runtime = {decide = function() calls = calls + 1 end}})
+    ui.reopenAll:onClick()
+    assert.equals(1, run())
+    assert.same({root, child}, opened)
+    assert.equals(0, calls)
+  end)
+
+  it("prioritizes children when their parent is configured to open nested bags", function()
+    local child, purse = bag(2866), bag(23396)
+    local root = bag(2854, {{child}})
+    local rules = {{enabled = true, itemId = 2854, openNested = true}}
+    local ui, run, requests = client(root, {purse = purse, rules = rules})
+    ui.reopenAll:onClick()
+    assert.equals(1, run())
+    assert.same({root, child, purse}, requests)
+  end)
+
+  it("skips a queued page that disappears after the initial scan", function()
+    local visible, hidden = bag(2866), bag(3000)
+    local root = bag(2854, {{visible}, {hidden}})
+    local seeks = {}
+    local ui, run, requests = client(root, {
+      afterOpen = function(item)
+        if item == visible then root.pages[2] = nil end
+      end,
+      observeSeek = function(page) seeks[#seeks + 1] = page end,
+    })
+    ui.reopenAll:onClick()
+    assert.equals(1, run())
+    assert.same({root, visible}, requests)
+    assert.same({}, seeks)
+  end)
+
+  it("keeps opening siblings when queued bags are removed or replaced with non-containers", function()
+    local removed, replaced, kept = bag(2866), bag(2866), bag(2866)
+    local ordinary = {isContainer = function() return false end}
+    local root = bag(2854, {{removed, replaced, kept}})
+    local ui, run, requests = client(root, {afterOpen = function(item, container, _, update, remove)
+      if item ~= root then return end
+      table.remove(root.pages[1], 1)
+      remove(container, 0, removed)
+      root.pages[1][1] = ordinary
+      update(container, 0, ordinary, replaced)
+    end})
+    ui.reopenAll:onClick()
+    assert.equals(1, run())
+    assert.same({root, kept}, requests)
   end)
 
   it("recognizes equivalent client handles delivered again for the same bag", function()
@@ -354,6 +399,28 @@ describe("Reopen All", function()
     assert.equals(inserted, opened[4])
   end)
 
+  it("uses verified positions for shifted bags without rescanning the parent's items", function()
+    local left, right, inserted = bag(2866), bag(2866), bag(2866)
+    local root = bag(2854, {{left, right}})
+    left.getPosition = function() return {z = 1} end
+    right.getPosition = function() return {z = 2} end
+    local scans = 0
+    local ui, run, requests = client(root, {
+      afterOpen = function(item, container, add)
+        if item ~= root then return end
+        table.insert(root.pages[1], 1, inserted)
+        add(container, 0, inserted)
+      end,
+      observeScan = function(item)
+        if item == root then scans = scans + 1 end
+      end,
+    })
+    ui.reopenAll:onClick()
+    assert.equals(1, run())
+    assert.same({root, left, right, inserted}, requests)
+    assert.equals(1, scans)
+  end)
+
   it("retries a lost open and reports a partial result after a repeated refusal", function()
     for _, permanent in ipairs({false, true}) do
       local missing, sibling = bag(2866), bag(2866)
@@ -386,10 +453,14 @@ describe("Reopen All", function()
   it("does not stop at 19 open windows or 50 bags of the same type", function()
     local children = {}
     for i = 1, 51 do children[i] = bag(2866) end
-    local ui, run, requests = client(bag(2854, {children}))
+    local watchdogs = 0
+    local ui, run, requests = client(bag(2854, {children}), {observeTimer = function(ms)
+      if ms > 1000 then watchdogs = watchdogs + 1 end
+    end})
     ui.reopenAll:onClick()
     assert.equals(1, run())
     assert.equals(52, #requests)
+    assert.equals(6, watchdogs)
   end)
 end)
 
