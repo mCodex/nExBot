@@ -56,6 +56,22 @@ describe("TargetBot selection from live creatures", function()
     assert(loadfile("targetbot/target_events.lua", "t", env))()
   end)
 
+  it("emits emergency and recovery without warning as HP crosses the threshold", function()
+    local notifications, warnings = {}, {}
+    env.EventTargeting.CombatCoordinator = {}
+    env.warn = function(message) warnings[#warnings + 1] = message end
+    assert(loadfile("core/event_bus.lua", "t", env))()
+    assert(loadfile("targetbot/target_events.lua", "t", env))()
+    for _, name in ipairs({"targetbot/emergency", "targetbot/emergency_cleared"}) do
+      env.EventBus.on(name, function() notifications[#notifications + 1] = name end)
+    end
+    for _, hp in ipairs({99, 20, 19, 90}) do
+      env.EventBus.emit("player:health", hp, 100, 100, 100)
+    end
+    assert.same({}, warnings)
+    assert.same({"targetbot/emergency", "targetbot/emergency_cleared"}, notifications)
+  end)
+
   it("keeps every arrival visible and evaluates paths only for matching candidates", function()
     for id = 1, 25 do
       local c = creature(id, id == 25)

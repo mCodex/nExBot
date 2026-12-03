@@ -363,10 +363,4 @@ if EventBus then
       EventTargeting.CombatCoordinator.onTargetChanged(creature, oldCreature)
     end
   end, 30)
-  EventBus.on("player:health", function(health, maxHealth, oldHealth, oldMax)
-    if TargetBot.isOff() then return end
-    if EventTargeting and EventTargeting.CombatCoordinator then
-      EventTargeting.CombatCoordinator.onPlayerHealthChange(health, maxHealth, oldHealth, oldMax)
-    end
-  end, 30)
 end
