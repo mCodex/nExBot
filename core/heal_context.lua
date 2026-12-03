@@ -39,13 +39,13 @@ local function snapshotOnce()
   end
 
   -- Get current mana (absolute value) for spell cost checks
-  local currentMana = 0
+  local currentMana
   if BotCore and BotCore.Stats and BotCore.Stats.getMp then
     currentMana = BotCore.Stats.getMp()
-  elseif mana then 
-    currentMana = mana() or 0
-  elseif player and player.getMana then 
-    currentMana = player:getMana() or 0 
+  elseif mana then
+    currentMana = mana()
+  elseif player and player.getMana then
+    currentMana = player:getMana()
   end
 
   local snap = {

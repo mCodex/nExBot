@@ -6,9 +6,6 @@ local getClientVersion = nExBot.Shared.getClientVersion
 
 local oldTibia = getClientVersion() < 960
 
--- Throttle table for unknown floor-change minimap color warnings (once per tile+color)
-local warnedUnknownFloor = {}
-
 -- Use canonical direction table from Directions module (DRY: SSoT is constants/directions.lua)
 local DIR_MOD_LOOKUP = Directions.DIR_TO_OFFSET
 
@@ -389,38 +386,10 @@ CaveBot.registerAction("goto", "green", function(value, retries, prev)
     CaveBot.ensureNavigatorRoute(playerPos.z)
   end
 
-  -- ========== FLOOR-CHANGE TILE DETECTION (before floor check) ==========
-  -- Allow goto to target floor-change tiles on different floors — the bot walks
-  -- there, steps on the tile, and waits for the Z transition. This is how the bot
-  -- recovers when stuck on the wrong floor (e.g. fell down a hole).
-  local Client = getClient()
-  local minimapColor = (Client and Client.getMinimapColor) and Client.getMinimapColor(destPos) or (g_map and g_map.getMinimapColor(destPos)) or 0
-  local isFloorChange = (FloorItems and FloorItems.isFloorChangeTile) and FloorItems.isFloorChangeTile(destPos) or false
+  if not CaveBot.isWaypointOnFloor(playerPos.z, destPos.z) then return false, true end
 
-  local expectedFloorAfterChange = nil
-  if isFloorChange then
-    precision = 0
-    if minimapColor == 210 or minimapColor == 211 then
-      expectedFloorAfterChange = destPos.z - 1
-    elseif minimapColor == 212 or minimapColor == 213 then
-      expectedFloorAfterChange = destPos.z + 1
-    end
-    if expectedFloorAfterChange == nil then
-      expectedFloorAfterChange = destPos.z
-      local warnKey = destPos.x .. "," .. destPos.y .. "," .. destPos.z .. ":" .. tostring(minimapColor)
-      if not warnedUnknownFloor[warnKey] then
-        warnedUnknownFloor[warnKey] = true
-        warn("[CaveBot] Floor-change tile at " .. destPos.x .. "," .. destPos.y .. "," .. destPos.z .. " has unknown minimap color " .. tostring(minimapColor) .. "; defaulting expectedFloor to " .. destPos.z)
-      end
-    end
-  end
-
-  -- ========== FLOOR CHECK ==========
-  -- Non-floor-change WPs on a different floor → instantFail.
-  -- Floor-change WPs on a different floor → allowed (walk there, wait for Z change).
-  if destPos.z ~= playerPos.z and not isFloorChange then
-    return false, true
-  end
+  local isFloorChange = CaveBot.isFloorChangeTile(destPos)
+  if isFloorChange then precision = 0 end
 
   -- ========== DISTANCE CALCULATIONS ==========
   local distX = math.abs(destPos.x - playerPos.x)
@@ -430,13 +399,6 @@ CaveBot.registerAction("goto", "green", function(value, retries, prev)
   -- ========== ARRIVAL CHECK ==========
   if CaveBot.isAtWaypoint(playerPos, destPos, precision) then
     CaveBot.clearWaypointTarget()
-    if isFloorChange then
-      if playerPos.z == expectedFloorAfterChange then
-        return true
-      end
-      CaveBot.delay(50)
-      return "retry"
-    end
     return true
   end
 
@@ -468,7 +430,7 @@ CaveBot.registerAction("goto", "green", function(value, retries, prev)
   end
 
   -- ========== BLOCKING MONSTER (retry > 2) ==========
-  if retries > 2 then
+  if retries > 2 and not isFloorChange then
     local blocker = getBlockingMonster(playerPos, destPos, maxDist)
     if blocker then
       local Client = getClient()

@@ -45,22 +45,12 @@ if EventBus then
     I.debouncedInvalidateAndRecalc()
   end, 20)
   -- Follow player integration
-  EventBus.on("followplayer/force_follow", function(leaderPos, distance)
+  EventBus.on("followplayer/force_follow", function()
     if TargetBot.isOff() then return end
-    pcall(function()
-      I.followPlayerForceMode = true
-      I.followPlayerForceExpiry = now + 2500
-      TargetBot.allowCaveBot(100)
-    end)
+    I.forceFollow()
   end, 100)
-  EventBus.on("followplayer/enabled", function(playerName)
-    if TargetBot.isOff() then return end
-    pcall(function() I.followPlayerForceMode = false; I.followPlayerForceExpiry = 0 end)
-  end, 80)
-  EventBus.on("followplayer/disabled", function()
-    if TargetBot.isOff() then return end
-    pcall(function() I.followPlayerForceMode = false; I.followPlayerForceExpiry = 0 end)
-  end, 80)
+  EventBus.on("followplayer/enabled", TargetBot.clearForceFollow, 80)
+  EventBus.on("followplayer/disabled", TargetBot.clearForceFollow, 80)
   -- CreatureCache handlers
   EventBus.on("monster:appear", function(creature)
     if TargetBot.isOff() then return end

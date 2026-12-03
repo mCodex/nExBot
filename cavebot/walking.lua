@@ -184,16 +184,13 @@ local function resolveWalkableDir(dir, playerPos, corridor)
   return dir
 end
 
-local lastCorridorFailure
-local function findCorridorPath(start, goal)
-  if not nExBotRuntime or not nExBotRuntime.decide or not PathUtils then return end
-  local x, y = math.max(0, math.min(start.x, goal.x) - 4), math.max(0, math.min(start.y, goal.y) - 4)
-  local width = math.min(65535, math.max(start.x, goal.x) + 4) - x + 1
-  local height = math.min(65535, math.max(start.y, goal.y) + 4) - y + 1
-  if width > 33 or height > 33 then return end
-  local failed = lastCorridorFailure
-  if failed and now >= failed.at and now - failed.at < 250 and failed.z == start.z
-      and failed.x == start.x and failed.y == start.y and failed.gx == goal.x and failed.gy == goal.y then return end
+local function probeCorridor(start, goal, padding)
+  local dx, dy = math.abs(start.x - goal.x), math.abs(start.y - goal.y)
+  local padX = math.min(padding, math.floor((32 - dx) / 2))
+  local padY = math.min(padding, math.floor((32 - dy) / 2))
+  local x, y = math.max(0, math.min(start.x, goal.x) - padX), math.max(0, math.min(start.y, goal.y) - padY)
+  local width = math.min(65535, math.max(start.x, goal.x) + padX) - x + 1
+  local height = math.min(65535, math.max(start.y, goal.y) + padY) - y + 1
   local tiles = {}
   for dy = 0, height - 1 do
     for dx = 0, width - 1 do
@@ -204,10 +201,25 @@ local function findCorridorPath(start, goal)
         and not PathUtils.isFieldTile(position, tile) and "1" or "0"
     end
   end
-  local path = nExBotRuntime.decide("corridor_path", {
+  return nExBotRuntime.decide("corridor_path", {
     width = width, height = height, tiles = table.concat(tiles),
     start = (start.y - y) * width + start.x - x, goal = (goal.y - y) * width + goal.x - x,
   })
+end
+
+local lastCorridorFailure
+local function findCorridorPath(start, goal)
+  if not nExBotRuntime or not nExBotRuntime.decide or not PathUtils then return end
+  local dx, dy = math.abs(start.x - goal.x), math.abs(start.y - goal.y)
+  if dx > 32 or dy > 32 then return end
+  local failed = lastCorridorFailure
+  if failed and now >= failed.at and now - failed.at < 250 and failed.z == start.z
+      and failed.x == start.x and failed.y == start.y and failed.gx == goal.x and failed.gy == goal.y then return end
+
+  local path = probeCorridor(start, goal, 4)
+  if type(path) == "table" and #path == 0 and (dx < 23 or dy < 23) then
+    path = probeCorridor(start, goal, 8)
+  end
   if type(path) == "table" and #path > 0 then
     lastCorridorFailure = nil
     return path
@@ -378,7 +390,7 @@ end
 
 CaveBot.walkTo = function(dest, maxDist, params)
   local playerPos = pos()
-  if not playerPos then return false end
+  if not playerPos or dest.z ~= playerPos.z then return false end
 
   params = params or {}
   local precision        = params.precision or 1
@@ -414,50 +426,18 @@ CaveBot.walkTo = function(dest, maxDist, params)
     return true
   end
 
-  -- Floor mismatch (allow floor-change WPs to pass through to special handling below)
-  if dest.z ~= playerPos.z and not allowFloorChange then return false end
-
   -- Reset anti-zigzag for short walks
   if PS() ~= NOOP_PS and math.max(distX, distY) <= 5 then PS().resetDirectionState() end
 
-  -- ========== FLOOR-CHANGE PATH (special handling) ==========
   if allowFloorChange then
     if player:isWalking() then return true end
-
-    -- For cross-floor floor-change tiles, walk to the same XY on the CURRENT floor
-    -- (the stairs/rope hole exists here, stepping on it triggers the Z change)
-    local walkDest = dest
-    if dest.z ~= playerPos.z then
-      walkDest = {x = dest.x, y = dest.y, z = playerPos.z}
-    end
-
-    local fdX = math.abs(walkDest.x - playerPos.x)
-    local fdY = math.abs(walkDest.y - playerPos.y)
-    local manhattan = fdX + fdY
-
-    if manhattan <= 3 then
-      -- Close: precise keyboard steps
-      local fcPath = PS().findPath(playerPos, walkDest, {ignoreNonPathable = true, precision = 0})
-      if fcPath and #fcPath > 0 then
-        local dir = fcPath[1]
-        local smoothed = PS().smoothDirection(dir, true) or dir
-        if canWalkDirection(smoothed, playerPos) then
-          return PS().walkStep(smoothed) ~= false
-        end
-        if dir ~= smoothed and canWalkDirection(dir, playerPos) then
-          return PS().walkStep(dir) ~= false
-        end
-      end
-      return false
-    else
-      -- Far: guarded autoWalk
-      local isSafe = PS().nativePathIsSafe(playerPos, walkDest, {ignoreNonPathable = true})
-      if isSafe then
-        return PS().autoWalk(walkDest, maxDist, {precision = precision}) ~= false
-      end
-      local direction = getDirectionTo(playerPos, walkDest)
-      return direction ~= nil and canWalkDirection(direction, playerPos) and PS().walkStep(direction) ~= false
-    end
+    local safe, path = PS().nativePathIsSafe(playerPos, dest, {
+      maxSteps = maxDist, precision = 0, requireGoal = true,
+      ignoreNonPathable = true, allowGoalFloorChange = true,
+    })
+    if not safe then return false end
+    local result = keyboardStep(path, playerPos, 1)
+    return result == true or result == "walking"
   end
 
   -- ========== NORMAL PATH ==========

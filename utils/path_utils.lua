@@ -108,7 +108,7 @@ end
 -- FLOOR-CHANGE DETECTION (Using constants/floor_items.lua as single source)
 
 -- Load FloorItems constants if available
-local FloorItems = (function()
+local FloorItems = FloorItems or (function()
   local ok, fi = pcall(dofile, "/constants/floor_items.lua")
   if ok and fi then return fi end
   ok, fi = pcall(dofile, "/core/constants/floor_items.lua")
@@ -180,40 +180,14 @@ PathUtils.FIELD_ITEMS = (FloorItems and FloorItems.FIELDS) or {
   [2130] = true, [2131] = true,
 }
 
--- Floor-change tile cache (lazy eviction — no periodic O(n) cleanup)
-local floorChangeCache = {}
-local floorChangeCacheSize = 0
-local CACHE_TTL = 2000
-local CACHE_MAX_SIZE = 200  -- Safety valve: clear entire cache if too large
-
--- Pure: Check if position is floor-change tile (cached with lazy per-entry TTL)
--- Uses integer key: pos.x * 1048576 + pos.y * 16 + pos.z — zero allocation vs string concat
 function PathUtils.isFloorChangeTile(pos, tile)
   if not pos then return false end
-  
-  -- Safety valve: prevent unbounded growth
-  if floorChangeCacheSize > CACHE_MAX_SIZE then
-    floorChangeCache = {}
-    floorChangeCacheSize = 0
-  end
-  
-  local key = pos.x * 1048576 + pos.y * 16 + pos.z
-  local cached = floorChangeCache[key]
-  if cached then
-    if now - cached.time < CACHE_TTL then
-      return cached.value
-    end
-    -- Lazy evict expired entry
-    floorChangeCache[key] = nil
-    floorChangeCacheSize = floorChangeCacheSize - 1
-  end
-  
+  if FloorItems then return FloorItems.isFloorChangeTile(pos, tile, getMap()) end
+
   -- Fast path: minimap color
   local map = getMap()
   local color = map and map.getMinimapColor and map.getMinimapColor(pos) or 0
   if PathUtils.FLOOR_CHANGE_COLORS[color] then
-    floorChangeCache[key] = {value = true, time = now}
-    floorChangeCacheSize = floorChangeCacheSize + 1
     return true
   end
   
@@ -221,6 +195,7 @@ function PathUtils.isFloorChangeTile(pos, tile)
   local result = false
   tile = tile or (map and map.getTile and map.getTile(pos))
   if tile then
+    if tile.hasFloorChange and tile:hasFloorChange() then return true end
     local ground = tile:getGround()
     if ground and PathUtils.FLOOR_CHANGE_ITEMS[ground:getId()] then
       result = true
@@ -232,8 +207,6 @@ function PathUtils.isFloorChangeTile(pos, tile)
     end
   end
   
-  floorChangeCache[key] = {value = result, time = now}
-  floorChangeCacheSize = floorChangeCacheSize + 1
   return result
 end
 

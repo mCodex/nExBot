@@ -1,13 +1,16 @@
+use std::borrow::Cow;
+
 use serde::Deserialize;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Map {
+struct Map<'a> {
     width: usize,
     height: usize,
     start: usize,
     goal: usize,
-    tiles: String,
+    #[serde(borrow)]
+    tiles: Cow<'a, str>,
 }
 
 fn reconstruct_path(cells: &[u8], stride: usize, start: usize, goal: usize) -> Vec<u8> {
@@ -93,7 +96,7 @@ fn shortest_path(tiles: &[u8], width: usize, start: usize, goal: usize) -> Vec<u
 }
 
 pub(crate) fn decide<'de>(input: impl serde::Deserializer<'de>) -> Option<serde_json::Value> {
-    let map: Map = Deserialize::deserialize(input).ok()?;
+    let map: Map<'_> = Deserialize::deserialize(input).ok()?;
     if !(1..=33).contains(&map.width)
         || !(1..=33).contains(&map.height)
         || map.tiles.len() != map.width * map.height

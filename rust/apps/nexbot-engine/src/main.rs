@@ -16,6 +16,7 @@ use tungstenite::{
 };
 
 mod combat_profile;
+mod replay;
 mod route_profile;
 mod target_profile;
 
@@ -26,6 +27,11 @@ fn main() -> ExitCode {
             println!("nexbot-engine {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        [command, path] if command == "replay" => replay::run(Path::new(path), 1),
+        [command, path, samples] if command == "replay" => match parse_number(samples) {
+            Some(samples) => replay::run(Path::new(path), samples),
+            None => Err(io::Error::other("invalid replay sample count")),
+        },
         [command, profile] if command == "serve" => serve(Path::new(profile)),
         [command, path] if command == "inspect-target" => target_profile::inspect(Path::new(path)),
         [command, path] if command == "inspect-route" => route_profile::inspect(Path::new(path)),
@@ -42,7 +48,7 @@ fn main() -> ExitCode {
             }
         }
         _ => Err(io::Error::other(
-            "usage: nexbot-engine --version | audit-combat <profile-directory> | serve <profile-directory> | diagnose <rust-session> | preview <rust-session> X Y Z | inspect-route <route-file.cfg> | inspect-target <target-file.json>",
+            "usage: nexbot-engine --version | audit-combat <profile-directory> | replay <observations.jsonl> [samples-per-series] | serve <profile-directory> | diagnose <rust-session> | preview <rust-session> X Y Z | inspect-route <route-file.cfg> | inspect-target <target-file.json>",
         )),
     };
 

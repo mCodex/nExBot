@@ -18,6 +18,15 @@ describe("heal_config", function()
     end
   end)
 
+  it("keeps each profile's rule lists independent", function()
+    local defaults = heal_config.createDefaults()
+    defaults[1].spellTable[1] = {spell = "exura"}
+    defaults[1].itemTable[1] = {item = 283}
+    assert.same({}, defaults[2].spellTable)
+    assert.same({}, defaults[2].itemTable)
+    assert.same({}, heal_config.createDefaults()[1].spellTable)
+  end)
+
   it("validateProfile accepts valid profile", function()
     local profile = {
       enabled = false,

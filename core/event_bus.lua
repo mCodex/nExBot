@@ -45,32 +45,28 @@ local _tileBurst = ZChangeGuard.checkTileBurst or function() return false end
 -- @param priority number: Optional priority (higher = called first)
 -- @return function: Unsubscribe function
 function EventBus.on(event, callback, priority)
-  priority = priority or 0
-  
-  if not listeners[event] then
-    listeners[event] = {}
-  end
-  
-  local entry = {
-    callback = callback,
-    priority = priority
-  }
-  
-  table.insert(listeners[event], entry)
-  
-  -- Sort by priority (descending)
-  table.sort(listeners[event], function(a, b)
-    return a.priority > b.priority
-  end)
-  
-  -- Return unsubscribe function
-  return function()
-    for i, e in ipairs(listeners[event] or {}) do
-      if e == entry then
-        table.remove(listeners[event], i)
-        break
-      end
+  local entry = {callback = callback, priority = priority or 0}
+  -- Replace the array on subscription changes so in-flight dispatch keeps its order.
+  local updated = {}
+  local inserted = false
+  for _, handler in ipairs(listeners[event] or {}) do
+    if not inserted and entry.priority > handler.priority then
+      updated[#updated + 1] = entry
+      inserted = true
     end
+    updated[#updated + 1] = handler
+  end
+  if not inserted then updated[#updated + 1] = entry end
+  listeners[event] = updated
+
+  return function()
+    if not entry.callback then return end
+    entry.callback = nil
+    local remaining = {}
+    for _, handler in ipairs(listeners[event]) do
+      if handler ~= entry then remaining[#remaining + 1] = handler end
+    end
+    listeners[event] = #remaining > 0 and remaining or nil
   end
 end
 
@@ -82,10 +78,12 @@ function EventBus.emit(event, ...)
   if not handlers then return end
 
   for i = 1, #handlers do
-    local handler = handlers[i]
-    local status, err = pcall(handler.callback, ...)
-    if not status then
-      warn("[EventBus] Error in handler for '" .. event .. "': " .. tostring(err))
+    local callback = handlers[i].callback
+    if callback then
+      local status, err = pcall(callback, ...)
+      if not status then
+        warn("[EventBus] Error in handler for '" .. event .. "': " .. tostring(err))
+      end
     end
   end
 end

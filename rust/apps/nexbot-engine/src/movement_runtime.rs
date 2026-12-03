@@ -172,8 +172,21 @@ struct VoteObservation {
     intents: Vec<Intent>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FloorWaypoint {
+    player_z: u8,
+    waypoint_z: u8,
+}
+
 pub fn decide<'de>(operation: &str, input: impl serde::Deserializer<'de>) -> Option<Value> {
     match operation {
+        "floor_waypoint" => {
+            let waypoint: FloorWaypoint = Deserialize::deserialize(input).ok()?;
+            Some(json!(
+                waypoint.player_z <= 15 && waypoint.player_z == waypoint.waypoint_z
+            ))
+        }
         "movement_dispatch" => {
             let observation = Deserialize::deserialize(input).ok()?;
             Some(json!(match select_dispatch(&observation) {
@@ -213,6 +226,22 @@ pub fn decide<'de>(operation: &str, input: impl serde::Deserializer<'de>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permits_explicit_waypoints_only_on_the_players_floor() {
+        assert_eq!(
+            decide("floor_waypoint", json!({"player_z": 6, "waypoint_z": 7})),
+            Some(json!(false))
+        );
+        assert_eq!(
+            decide("floor_waypoint", json!({"player_z": 7, "waypoint_z": 7})),
+            Some(json!(true))
+        );
+        assert_eq!(
+            decide("floor_waypoint", json!({"player_z": 16, "waypoint_z": 16})),
+            Some(json!(false))
+        );
+    }
 
     #[test]
     fn limits_dispatch_to_the_prefix_and_walks_one_checked_field_at_a_time() {

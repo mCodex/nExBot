@@ -219,6 +219,7 @@ TargetCore.PathSafety.FLOOR_CHANGE_ITEMS = (FloorItems and FloorItems.FLOOR_CHAN
 
 -- Check if tile position is a floor-change tile (no caching here)
 function TargetCore.PathSafety.isFloorChangeTile(pos)
+  if PathUtils and PathUtils.isFloorChangeTile then return PathUtils.isFloorChangeTile(pos) end
   if not pos then return false end
   local Client = getClient()
   local color = (Client and Client.getMinimapColor) and Client.getMinimapColor(pos) or (g_map and g_map.getMinimapColor and g_map.getMinimapColor(pos)) or 0

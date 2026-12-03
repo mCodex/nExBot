@@ -88,7 +88,7 @@ fn snapshot_probes_adjacent_tile_and_accepts_correlated_response() {
 }
 
 #[test]
-fn stale_ack_cannot_cross_generation_or_deadline() {
+fn cancelled_probe_reply_is_consumed_without_a_result_but_deadline_is_enforced() {
     let mut state = session();
     state.handle(hello('a'), 0).unwrap();
     state
@@ -118,8 +118,9 @@ fn stale_ack_cannot_cross_generation_or_deadline() {
             },
             3
         ),
-        Err(SessionError::Stale)
+        Ok(None)
     );
+    assert_eq!(state.probe_result(), None);
 
     let mut state = session();
     state.handle(hello('a'), 0).unwrap();

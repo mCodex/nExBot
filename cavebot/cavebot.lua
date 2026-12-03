@@ -255,7 +255,6 @@ CaveBot.clearWalkingState = function()
 end
 
 -- FORWARD DECLARATIONS (functions defined later but used early)
-local findNearestGlobalWaypoint  -- Defined in WAYPOINT FINDER section
 local findReachableWaypoint      -- Unified search (TSP scoring), defined in WAYPOINT FINDER
 local checkStartupWaypoint       -- Defined in STARTUP DETECTION section
 local invalidateWaypointCache    -- Defined in WAYPOINT CACHE section
@@ -267,7 +266,7 @@ local resetWaypointEngine        -- Defined below runWaypointEngine
 local chebyshevDist = Directions.chebyshevDistance  -- SSoT: constants/directions.lua
 local waypointPositionCache = {} -- Waypoint position cache table
 local waypointCacheValid = false
-local waypointCacheFloors = {}
+local recoveryProbe
 local startupWaypointFound = false
 local startupCheckTime = nil   -- Set on first check to enforce 500ms delay
 local startupFocusTarget = nil -- Fallback child ref when focusChild fails on startup
@@ -276,8 +275,7 @@ local startupFocusTarget = nil -- Fallback child ref when focusChild fails on st
   WAYPOINT ENGINE
   
   Simple stuck detection → recovery → blacklist system.
-  Recovery picks nearest non-blacklisted WP by distance.
-  No path prevalidation — the goto callback is the real validator.
+  Recovery checks a bounded batch of non-blacklisted waypoints for safe paths.
 ]]
 
 -- WAYPOINT ENGINE STATE
@@ -411,6 +409,20 @@ focusWaypointForRecovery = function(targetChild, targetIndex)
   WaypointEngine.recoveryJustFocused = true
 end
 
+local function canReachWaypoint(position, waypoint, distance)
+  if position.z ~= waypoint.z then return false end
+  if distance == 0 then return true end
+  local stair = waypoint.isGoto and CaveBot.isFloorChangeTile and CaveBot.isFloorChangeTile(waypoint)
+  local pathStrategy = getPS()
+  return pathStrategy and pathStrategy.nativePathIsSafe and pathStrategy.nativePathIsSafe(position, waypoint, {
+    maxSteps = math.min(distance * 3 + 10, 100),
+    precision = 0,
+    requireGoal = true,
+    allowGoalFloorChange = stair,
+    ignoreNonPathable = stair,
+  }) or false
+end
+
 -- DRIFT DETECTION: Proactive nearest-WP refocus
 -- When the player drifts far from the current WP (e.g. after chasing a monster),
 -- find and focus the nearest reachable WP instead of walking all the way back.
@@ -440,7 +452,8 @@ local function maybeRefocusNearestWaypoint(playerPos)
       end
       if wpIdx then
         local wp = waypointPositionCache[wpIdx]
-        if wp and wp.child and not isWaypointBlacklisted(wp.child) then
+        if wp and wp.child and not isWaypointBlacklisted(wp.child)
+            and canReachWaypoint(playerPos, wp, chebyshevDist(playerPos, wp)) then
           print("[CaveBot] Segment drift: " .. math.floor(driftDist) .. " tiles off-route, focusing WP" .. wpIdx)
           focusWaypointForRecovery(wp.child, wpIdx)
           WaypointEngine.lastRefocusTime = now
@@ -508,67 +521,7 @@ local function executeRecovery()
     WaypointEngine.recoveryStartedAt = now  -- reset timer for next cycle
   end
 
-  -- PRIMARY: Segment-aware forward-only recovery via WaypointNavigator
-  if WaypointNavigator and type(CaveBot.ensureNavigatorRoute) == 'function' then
-    CaveBot.ensureNavigatorRoute(playerPos.z)
-    local wpIdx, wpPos
-    if type(WaypointNavigator.getNextWaypoint) == 'function' then
-      wpIdx, wpPos = WaypointNavigator.getNextWaypoint(playerPos)
-    end
-    if wpIdx then
-      local wp = waypointPositionCache[wpIdx]
-      -- If navigator's suggestion is blacklisted, walk forward through gotoIndices
-      if wp and wp.child and isWaypointBlacklisted(wp.child) then
-        local gotoIndices = WaypointNavigator.getGotoIndices and WaypointNavigator.getGotoIndices() or {}
-        local originalWpIdx = wpIdx
-        local startFound = false
-        -- Forward search: from the suggested WP onward
-        for _, gIdx in ipairs(gotoIndices) do
-          if gIdx == originalWpIdx then startFound = true end
-          if startFound and gIdx ~= originalWpIdx then
-            local fwdWp = waypointPositionCache[gIdx]
-            if fwdWp and fwdWp.child and not isWaypointBlacklisted(fwdWp.child) and fwdWp.z == playerPos.z then
-              wp = fwdWp
-              wpIdx = gIdx
-              break
-            end
-          end
-        end
-        -- Wrap around: check from beginning of gotoIndices up to original
-        if isWaypointBlacklisted(wp.child) then
-          for _, gIdx in ipairs(gotoIndices) do
-            if gIdx == originalWpIdx then break end
-            local fwdWp = waypointPositionCache[gIdx]
-            if fwdWp and fwdWp.child and not isWaypointBlacklisted(fwdWp.child) and fwdWp.z == playerPos.z then
-              wp = fwdWp
-              wpIdx = gIdx
-              break
-            end
-          end
-        end
-      end
-      if wp and wp.child and not isWaypointBlacklisted(wp.child) then
-        -- If we're already within arrival distance (3 tiles) of this WP,
-        -- skip to the WP after it to avoid the loop:
-        -- recovery→WP#N→instant arrive→WP#N+1→walk fail→recovery→WP#N...
-        local d = math.max(math.abs(playerPos.x - wp.x), math.abs(playerPos.y - wp.y))
-        if d <= 3 then
-          -- Focus this WP so the main loop can advance past it immediately
-          ui.list:focusChild(wp.child)
-          actionRetries = 0
-          transitionTo("NORMAL")
-          return true
-        end
-        -- print("[CaveBot] Recovery (segment-aware): focusing forward WP" .. wpIdx)
-        focusWaypointForRecovery(wp.child, wpIdx)
-        transitionTo("NORMAL")
-        return true
-      end
-    end
-  end
-
-  -- FALLBACK: Same-floor nearest non-blacklisted WP by distance
-  local child, idx = findReachableWaypoint(playerPos, { maxCandidates = 30 })
+  local child, idx, pending = findReachableWaypoint(playerPos, { maxCandidates = 30, excludeCurrent = false, gotoOnly = true })
   if child then
     print("[CaveBot] Recovery: focusing waypoint " .. idx)
     focusWaypointForRecovery(child, idx)
@@ -576,60 +529,7 @@ local function executeRecovery()
     return true
   end
 
-  -- Floor-change tile recovery: find nearest stair/rope/ladder on current floor
-  -- that leads to a floor with waypoints. Scans minimap colors for floor-change tiles.
-  local function findNearestFloorChangeTile(pPos, targetFloors)
-    local getMinimapColor = g_map and g_map.getMinimapColor
-    if not getMinimapColor then return nil end
-    local FC_COLORS = { [210]=true, [211]=true, [212]=true, [213]=true }
-    local best, bestDist = nil, math.huge
-    -- Scan 8-tile radius around player
-    for dx = -8, 8 do
-      for dy = -8, 8 do
-        local tilePos = {x = pPos.x + dx, y = pPos.y + dy, z = pPos.z}
-        local ok, color = pcall(getMinimapColor, tilePos)
-        if ok and FC_COLORS[color] then
-          local d = math.abs(dx) + math.abs(dy)
-          if d < bestDist then
-            bestDist = d
-            best = tilePos
-          end
-        end
-      end
-    end
-    return best
-  end
-
-  -- Determine which floors have WPs
-  local floorsWithWPs = {}
-  for _, wp in pairs(waypointPositionCache) do
-    if wp.isGoto then floorsWithWPs[wp.z] = true end
-  end
-  local targetFloors = {}
-  for floorZ in pairs(floorsWithWPs) do
-    if floorZ ~= playerPos.z then targetFloors[#targetFloors + 1] = floorZ end
-  end
-
-  if #targetFloors > 0 then
-    local fcTile = findNearestFloorChangeTile(playerPos, targetFloors)
-    if fcTile then
-      -- Walk to the floor-change tile; Z-change handler at top of macro will
-      -- transition to NORMAL after the actual floor change fires. Don't
-      -- transition here — if the walk stalls we stay in RECOVERING.
-      print("[CaveBot] Recovery: walking to floor-change tile at " .. fcTile.x .. "," .. fcTile.y .. "," .. fcTile.z)
-      CaveBot.walkTo(fcTile, 20, { allowFloorChange = true, precision = 0 })
-      return true  -- stay in RECOVERING until Z-change handler fires
-    end
-  end
-
-  -- Cross-floor fallback (adjacent floors ±1)
-  child, idx = findReachableWaypoint(playerPos, { maxCandidates = 30, searchAllFloors = true })
-  if child then
-    print("[CaveBot] Recovery: cross-floor waypoint " .. idx)
-    focusWaypointForRecovery(child, idx)
-    transitionTo("NORMAL")
-    return true
-  end
+  if pending then return true end
 
   -- No reachable WP found — idle in RECOVERING state.
   -- Don't skip to next index (causes instantFail cascade → all blacklisted → clear → repeat).
@@ -784,7 +684,8 @@ cavebotMacro = macro(75, function()  -- 75ms for smooth, responsive walking
   
   local checkingMonsters = TargetBot and TargetBot.isCheckingVisibleMonsters and TargetBot.isCheckingVisibleMonsters()
   local targetBotBlocking = false
-  if checkingMonsters or (targetBotIsActive and targetBotIsActive()) then
+  local forcedFollow = TargetBot and TargetBot.isForceFollowActive and TargetBot.isForceFollowActive()
+  if not forcedFollow and (checkingMonsters or (targetBotIsActive and targetBotIsActive())) then
     local blocked = checkingMonsters or TargetBot.smartPullActive
     if not blocked and targetBotIsCaveBotAllowed then
       blocked = not targetBotIsCaveBotAllowed()
@@ -1282,12 +1183,12 @@ end
 
 -- WAYPOINT CACHE (DRY: Single source of truth for waypoint positions)
 
--- Note: waypointPositionCache, waypointCacheValid, waypointCacheFloors declared at top
+-- Note: waypointPositionCache and waypointCacheValid are declared at the top.
 
 invalidateWaypointCache = function()
   waypointPositionCache = {}
   waypointCacheValid = false
-  waypointCacheFloors = {}
+  recoveryProbe = nil
   -- Invalidate WaypointNavigator route (segment cache is stale)
   if WaypointNavigator and WaypointNavigator.invalidate then
     WaypointNavigator.invalidate()
@@ -1310,7 +1211,6 @@ buildWaypointCache = function()
   if waypointCacheValid then return end
   
   waypointPositionCache = {}
-  waypointCacheFloors = {}
   local actions = ui.list:getChildren()
   
   for i, child in ipairs(actions) do
@@ -1325,37 +1225,28 @@ buildWaypointCache = function()
         index = i,
         isGoto = (child.action == "goto"),
       }
-      waypointCacheFloors[pos.z] = true
     end
   end
   
   waypointCacheValid = true
 end
 
--- Lightweight distance-only search for the nearest goto WP on a given floor.
--- No path validation — the goto callback's walkTo handles pathfinding.
--- Used for immediate rescue WP focus after accidental floor changes.
-findNearestSameFloorGoto = function(pp, floorZ, maxDist)
-  buildWaypointCache()
-  local bestChild, bestIdx, bestDist = nil, nil, math.huge
-  for i, wp in pairs(waypointPositionCache) do
-    if wp.isGoto and wp.z == floorZ then
-      local d = math.max(math.abs(pp.x - wp.x), math.abs(pp.y - wp.y))
-      if d <= maxDist and d < bestDist then
-        bestChild, bestIdx, bestDist = wp.child, i, d
-      end
-    end
+function CaveBot.isWaypointOnFloor(playerZ, waypointZ)
+  local runtime = nExBotRuntime
+  if runtime then
+    local eligible = runtime.decide("floor_waypoint", {player_z = playerZ, waypoint_z = waypointZ})
+    if type(eligible) == "boolean" then return eligible end
   end
-  return bestChild, bestIdx
+  return playerZ == waypointZ
 end
 
--- WAYPOINT FINDER (distance sort + path validation on top candidates)
---
--- Phase 1: Collect candidates by Chebyshev distance.
--- Phase 2: Path-validate the top 5 closest (strict findPath, no ignoreNonPathable).
---          This catches WPs behind walls without validating every single WP.
--- Phase 3: Proximity guarantee — always validate the 3 closest WPs even if
---          they exceed gotoMaxDistance, so very nearby WPs are never skipped.
+-- Rescue after floor changes uses the same reachability check on the newly observed floor.
+findNearestSameFloorGoto = function(pp, floorZ, maxDist)
+  if pp.z ~= floorZ then return nil, nil end
+  return findReachableWaypoint(pp, {
+    maxDist = maxDist, excludeCurrent = false, forceDistanceBased = true, gotoOnly = true,
+  })
+end
 
 findReachableWaypoint = function(playerPos, options)
   buildWaypointCache()
@@ -1365,8 +1256,9 @@ findReachableWaypoint = function(playerPos, options)
   local maxDist         = options.maxDist or CaveBot.getMaxGotoDistance()
   local maxCandidates   = options.maxCandidates or 15
   local excludeCurrent  = (options.excludeCurrent ~= false)
-  local searchAllFloors = options.searchAllFloors or false
   local playerZ         = playerPos.z
+
+  local rejectedIndex
 
   -- PRIMARY: Segment-aware forward-only resolution via WaypointNavigator
   -- This ensures the bot always picks the correct NEXT waypoint in sequence,
@@ -1393,13 +1285,14 @@ findReachableWaypoint = function(playerPos, options)
       if wp and wp.child and not isWaypointBlacklisted(wp.child) then
         local dist = chebyshevDist(playerPos, wp)
         if dist <= maxDist then
-          return wp.child, wpIdx
+          if canReachWaypoint(playerPos, wp, dist) then return wp.child, wpIdx end
+          rejectedIndex = wpIdx
         end
       end
     end
   end
 
-  -- FALLBACK: Distance-based search (original logic for startup, cross-floor, etc.)
+  -- FALLBACK: Order same-floor candidates, then verify a bounded batch.
 
   local currentIdx = 0
   if ui and ui.list then
@@ -1407,104 +1300,55 @@ findReachableWaypoint = function(playerPos, options)
     if focused then currentIdx = ui.list:getChildIndex(focused) end
   end
 
-  -- Collect same-floor, non-blacklisted candidates (prefer goto WPs for recovery)
   local candidates = {}
   for i, wp in pairs(waypointPositionCache) do
-    if isWaypointBlacklisted(wp.child) then goto continue end
-    if excludeCurrent and i == currentIdx then goto continue end
-    if wp.z ~= playerZ then goto continue end
-
-    local dist = chebyshevDist(playerPos, wp)
-    -- Include if within maxDist OR if it's one of the very closest (proximity guarantee)
-    if dist > maxDist * 1.5 then goto continue end
-
-    candidates[#candidates + 1] = {
-      index = i, dist = dist, child = wp.child,
-      x = wp.x, y = wp.y, z = wp.z,
-      isGoto = wp.isGoto, withinRange = (dist <= maxDist)
-    }
-    ::continue::
-  end
-
-  if #candidates == 0 and not searchAllFloors then
-    return nil, nil
-  end
-
-  -- Sort by distance
-  table.sort(candidates, function(a, b) return a.dist < b.dist end)
-
-  -- Path-validate top candidates (max 5 strict A* calls, bounded cost)
-  -- This prevents selecting WPs behind walls during recovery.
-  local PATH_VALIDATE_COUNT = 5
-  local PROXIMITY_GUARANTEE = 3
-  local validated = {}
-
-  for rank, c in ipairs(candidates) do
-    if rank > maxCandidates then break end
-
-    -- Proximity guarantee: always validate the 3 closest regardless of maxDist
-    local shouldValidate = (rank <= PROXIMITY_GUARANTEE) or c.withinRange
-    if not shouldValidate then goto skip_candidate end
-
-    -- Path validation: strict findPath (no ignoreNonPathable).
-    -- Generous maxSteps (100) accounts for obstacle detours that make
-    -- the real path 2-5x longer than Chebyshev distance.
-    local ps = getPS()
-    if rank <= PATH_VALIDATE_COUNT and ps and ps.findPath then
-      local path = ps.findPath(playerPos, c, {
-        maxSteps = math.min(math.floor(c.dist * 3) + 10, 100),
-      })
-      if path and #path > 0 then
-        validated[#validated + 1] = c
-      end
-    else
-      -- Beyond validation budget: accept by distance (legacy behavior)
-      if c.withinRange then
-        validated[#validated + 1] = c
-      end
-    end
-    ::skip_candidate::
-  end
-
-  -- Return the nearest validated candidate (prefer goto WPs)
-  if #validated > 0 then
-    -- Prefer goto WPs over other types for recovery (goto WPs are actionable)
-    for _, v in ipairs(validated) do
-      if v.isGoto then return v.child, v.index end
-    end
-    return validated[1].child, validated[1].index
-  end
-
-  -- Cross-floor fallback
-  if searchAllFloors then
-    for _, floorZ in ipairs({playerZ - 1, playerZ + 1}) do
-      if waypointCacheFloors[floorZ] then
-        local best, bestDist, bestIdx = nil, math.huge, 0
-        for i, wp in pairs(waypointPositionCache) do
-          if wp.z == floorZ and not isWaypointBlacklisted(wp.child) then
-            local d = chebyshevDist(playerPos, wp)
-            if d < bestDist then
-              best, bestDist, bestIdx = wp.child, d, i
-            end
-          end
-        end
-        if best then return best, bestIdx end
+    if wp.z == playerZ and i ~= rejectedIndex
+        and not (excludeCurrent and i == currentIdx)
+        and not (options.gotoOnly and not wp.isGoto)
+        and not isWaypointBlacklisted(wp.child) then
+      local dist = chebyshevDist(playerPos, wp)
+      if dist <= maxDist * 1.5 then
+        candidates[#candidates + 1] = {waypoint = wp, distance = dist}
       end
     end
   end
 
-  return nil, nil
-end
+  table.sort(candidates, function(a, b)
+    if a.distance == b.distance then return a.waypoint.index < b.waypoint.index end
+    return a.distance < b.distance
+  end)
 
--- Legacy wrapper (used by floor-change recovery and startup)
-findNearestGlobalWaypoint = function(playerPos, maxDist, options)
-  options = options or {}
-  return findReachableWaypoint(playerPos, {
-    maxDist         = maxDist,
-    maxCandidates   = options.maxCandidates or 10,
-    excludeCurrent  = true,
-    searchAllFloors = options.searchAllFloors or false,
-  })
+  local limit = math.min(maxCandidates, #candidates)
+  if limit == 0 then return nil, nil end
+  local probe = recoveryProbe
+  if not probe or probe.x ~= playerPos.x or probe.y ~= playerPos.y or probe.z ~= playerZ
+      or probe.maxDist ~= maxDist or probe.current ~= currentIdx or probe.gotoOnly ~= options.gotoOnly
+      or probe.limit ~= limit then
+    probe = {x = playerPos.x, y = playerPos.y, z = playerZ, maxDist = maxDist,
+      current = currentIdx, gotoOnly = options.gotoOnly, limit = limit, cursor = 1}
+    recoveryProbe = probe
+  end
+
+  local last = math.min(probe.cursor + 4, limit)
+  local reachable
+  for index = probe.cursor, last do
+    local candidate = candidates[index]
+    if (index <= 3 or candidate.distance <= maxDist)
+        and canReachWaypoint(playerPos, candidate.waypoint, candidate.distance) then
+      if candidate.waypoint.isGoto then
+        reachable = candidate.waypoint
+        break
+      end
+      reachable = reachable or candidate.waypoint
+    end
+  end
+
+  if reachable then
+    probe.cursor = 1
+    return reachable.child, reachable.index
+  end
+  probe.cursor = last < limit and last + 1 or 1
+  return nil, nil, probe.cursor ~= 1
 end
 
 -- STARTUP WAYPOINT DETECTION
@@ -1528,37 +1372,20 @@ checkStartupWaypoint = function()
   
   buildWaypointCache()
   
-  -- Find nearest reachable waypoint globally
-  local maxDist = CaveBot.getMaxGotoDistance()
-  local nearestChild, nearestIndex = findNearestGlobalWaypoint(playerPos, maxDist, {
-    maxCandidates = 10,
-    preferCurrentFloor = true,
-    searchAllFloors = false
-  })
-  
-  if nearestChild then
-    print("[CaveBot] Startup: Found nearest reachable waypoint at index " .. nearestIndex)
-    startupWaypointFound = true  -- Set BEFORE focusWaypointForRecovery (focusChild may crash)
-    startupFocusTarget = nearestChild
-    focusWaypointForRecovery(nearestChild, nearestIndex)
-    return
-  end
-  
-  -- Extended search: larger distance, more candidates
-  local extendedChild, extendedIndex = findNearestGlobalWaypoint(playerPos, maxDist * 2, {
+  local child, index, pending = findReachableWaypoint(playerPos, {
+    maxDist = CaveBot.getMaxGotoDistance() * 2,
     maxCandidates = 15,
-    preferCurrentFloor = true,
-    searchAllFloors = true  -- Try adjacent floors
+    excludeCurrent = false,
   })
-  
-  if extendedChild then
-    print("[CaveBot] Startup: Found waypoint at extended range, index " .. extendedIndex)
+  if child then
+    print("[CaveBot] Startup: Found nearest reachable waypoint at index " .. index)
     startupWaypointFound = true
-    startupFocusTarget = extendedChild
-    focusWaypointForRecovery(extendedChild, extendedIndex)
-  else
-    warn("[CaveBot] Startup: No reachable waypoint found. Bot may be stuck.")
+    startupFocusTarget = child
+    focusWaypointForRecovery(child, index)
+  elseif not pending then
+    warn("[CaveBot] Startup: No reachable waypoint found. Entering recovery.")
     startupWaypointFound = true
+    transitionTo("RECOVERING")
   end
 end
 

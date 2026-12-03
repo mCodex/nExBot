@@ -216,11 +216,11 @@ end
   @param pos Position
   @return boolean
 ]]
-function FloorItems.isFloorChangeTile(pos)
+function FloorItems.isFloorChangeTile(pos, tile, map)
   if not pos then return false end
   
   -- Fast path: minimap color
-  local map = g_map
+  map = map or g_map
   if map and map.getMinimapColor then
     local color = map.getMinimapColor(pos)
     if FloorItems.FLOOR_CHANGE_COLORS[color] then
@@ -229,18 +229,15 @@ function FloorItems.isFloorChangeTile(pos)
   end
   
   -- Slow path: tile inspection
-  local tile = map and map.getTile and map.getTile(pos)
-  if tile then
-    local ground = tile:getGround()
-    if ground and FloorItems.FLOOR_CHANGE[ground:getId()] then
-      return true
-    end
-    local topThing = tile:getTopThing()
-    if topThing and topThing.isItem and topThing:isItem() and FloorItems.FLOOR_CHANGE[topThing:getId()] then
-      return true
-    end
-  end
-  
+  tile = tile or (map and map.getTile and map.getTile(pos))
+  if not tile then return false end
+  if tile.hasFloorChange and tile:hasFloorChange() then return true end
+  local ground = tile:getGround()
+  if ground and FloorItems.FLOOR_CHANGE[ground:getId()] then return true end
+  local useThing = tile.getTopUseThing and tile:getTopUseThing()
+  if useThing and useThing:isItem() and FloorItems.FLOOR_CHANGE[useThing:getId()] then return true end
+  local top = tile:getTopThing()
+  if top and top:isItem() and FloorItems.FLOOR_CHANGE[top:getId()] then return true end
   return false
 end
 

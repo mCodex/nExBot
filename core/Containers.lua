@@ -41,9 +41,15 @@ local deepClone = nExBot.Shared.deepClone
 
 local _configData = nil
 local _saveTimer = nil
+local usingCharacterDB = false
+local pendingOptions = {}
+
+local function characterDBReady()
+    return CharacterDB and CharacterDB.isReady and CharacterDB.isReady()
+end
 
 local function scheduleSave()
-    if not CharacterDB or not CharacterDB.isReady or not CharacterDB.isReady() then return end
+    if not characterDBReady() then return end
     if not _configData then return end
     if _saveTimer then removeEvent(_saveTimer) end
     _saveTimer = schedule(300, function()
@@ -55,7 +61,8 @@ end
 local function initConfig()
     local cfg = {}
     
-    if CharacterDB and CharacterDB.isReady and CharacterDB.isReady() then
+    if characterDBReady() then
+        usingCharacterDB = true
         cfg = CharacterDB.getModule("containers") or {}
         
         if not cfg._migrated and storage[panelName] then
@@ -65,6 +72,14 @@ local function initConfig()
             end
             cfg._migrated = true
             CharacterDB.setModule("containers", cfg)
+        end
+        if next(pendingOptions) then
+            for key, value in pairs(pendingOptions) do
+                cfg[key] = value
+            end
+            pendingOptions = {}
+            CharacterDB.setModule("containers", cfg)
+            CharacterDB.save()
         end
     else
         if storage[panelName] and type(storage[panelName]) == "table" then
@@ -82,24 +97,27 @@ local function initConfig()
     return cfg
 end
 
+local function getConfig()
+    if not _configData or (not usingCharacterDB and characterDBReady()) then
+        return initConfig()
+    end
+    return _configData
+end
+
 local function createConfigProxy()
     return setmetatable({}, {
         __index = function(t, k)
-            if not _configData then initConfig() end
-            return _configData[k]
+            return getConfig()[k]
         end,
         __newindex = function(t, k, v)
-            if not _configData then initConfig() end
-            _configData[k] = v
+            getConfig()[k] = v
             scheduleSave()
         end,
         __pairs = function(t) 
-            if not _configData then initConfig() end
-            return pairs(_configData) 
+            return pairs(getConfig())
         end,
         __ipairs = function(t) 
-            if not _configData then initConfig() end
-            return ipairs(_configData) 
+            return ipairs(getConfig())
         end,
     })
 end
@@ -107,9 +125,13 @@ end
 initConfig()
 local config = createConfigProxy()
 
-local function saveConfig()
-    if CharacterDB and CharacterDB.isReady and CharacterDB.isReady() and _configData then
+local function saveConfig(option)
+    if usingCharacterDB then
         CharacterDB.setModule("containers", _configData)
+        if option then CharacterDB.save() end
+    elseif option then
+        storage[panelName] = _configData
+        pendingOptions[option] = _configData[option]
     end
 end
 
@@ -227,9 +249,8 @@ end
 
 syncUIWithConfig()
 
-schedule(500, function()
-    if CharacterDB and CharacterDB.isReady and CharacterDB.isReady() then
-        initConfig()
+local function syncAfterCharacterLoad()
+    if characterDBReady() then
         syncUIWithConfig()
         if setupWindow then
             if refreshContainerList then refreshContainerList() end
@@ -239,7 +260,12 @@ schedule(500, function()
             setupWindow.lootBag:setChecked(config.lootBag == true)
         end
     end
-end)
+end
+if CharacterDB and not usingCharacterDB then
+    schedule(500, syncAfterCharacterLoad)
+    schedule(1500, syncAfterCharacterLoad)
+    schedule(3000, syncAfterCharacterLoad)
+end
 
 local selectedContainerIndex = nil
 
@@ -615,7 +641,7 @@ end
 containerUI.openAll.onClick = function(widget)
     config.autoOpenOnLogin = not config.autoOpenOnLogin
     widget:setChecked(config.autoOpenOnLogin)
-    saveConfig()
+    saveConfig("autoOpenOnLogin")
 end
 
 containerUI.setupBtn.onClick = function(widget)
@@ -654,13 +680,13 @@ end
 containerUI.purseSwitch.onClick = function(widget)
     config.purse = not config.purse
     widget:setChecked(config.purse)
-    saveConfig()
+    saveConfig("purse")
 end
 
 containerUI.autoMinSwitch.onClick = function(widget)
     config.autoMinimize = not config.autoMinimize
     widget:setChecked(config.autoMinimize)
-    saveConfig()
+    saveConfig("autoMinimize")
 end
 
 

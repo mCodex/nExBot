@@ -1,0 +1,6 @@
+{"operation":"corridor_path","input":{"width":3,"height":3,"start":0,"goal":2,"tiles":"101101111"},"expected":[2,2,1,1,0,0]}
+{"operation":"corridor_path","input":{"width":2,"height":2,"start":0,"goal":3,"tiles":"1001"},"expected":[]}
+{"operation":"target_rank","input":{"player":{"x":10,"y":10,"z":7},"current":7,"candidates":[{"id":7,"position":{"x":11,"y":10,"z":7},"priority":9500,"hp":5,"cost":2,"sight":true},{"id":6,"position":{"x":10,"y":11,"z":7},"priority":10000,"hp":90,"cost":1,"sight":true},{"id":8,"position":{"x":10,"y":11,"z":6},"priority":70000,"hp":90,"cost":0,"sight":true}]},"expected":7}
+{"operation":"attack","input":{"observed":4,"required":4,"at_least":true,"mana":200,"required_mana":100,"target_hp":90,"min_hp":1,"max_hp":100,"distance":1,"players_nearby":true,"protect_players":true},"expected":false}
+{"operation":"self_heal","input":{"hp":29,"mp":90,"mana":200,"in_pz":true,"rules":[{"hp":50,"above":false,"potion":false,"cost":100,"ready":false},{"hp":30,"above":false,"potion":true,"cost":0,"ready":true}]},"expected":2}
+{"operation":"ally_heal","input":{"self_hp":49,"self_mp":100,"min_hp":20,"min_mp":50,"mana":150,"hp":30,"distance":1,"can_shoot":true,"friends_needing_heal":2,"rules":[{"action":"spell","threshold":30,"range":7,"cost":100,"ready":true,"min_friends":0}]},"expected":0}

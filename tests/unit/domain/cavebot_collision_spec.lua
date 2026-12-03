@@ -150,6 +150,69 @@ describe("CaveBot first-step collision", function()
     assert.equals(1, advances)
   end)
 
+  it("rejects a newly visible floor transition before dispatching a cached corridor step", function()
+    currentPosition = {x = 884, y = 1403, z = 6}
+    local goal = {x = 886, y = 1403, z = 6}
+    local nextTile = {x = 885, y = 1403, z = 6}
+    local hazard = false
+    local tile = {
+      isWalkable = function() return true end, getGround = function() end,
+      getTopThing = function() end, getItems = function() return {} end,
+    }
+    _G.g_map = {getTile = function(p)
+      if p.x == nextTile.x and p.y == nextTile.y then
+        tile.hasFloorChange = function() return hazard end
+        return tile
+      end
+      return {isWalkable = tile.isWalkable, getGround = tile.getGround,
+        getTopThing = tile.getTopThing, getItems = tile.getItems}
+    end}
+    local old = FloorItems
+    _G.FloorItems = dofile("constants/floor_items.lua")
+    dofile("utils/path_utils.lua")
+    _G.FloorItems = old
+    assert.is_false(PathUtils.isFloorChangeTile(nextTile))
+    hazard = true
+    cursor = {path = {1, 1}, idx = 1, dest = goal}
+    assert.is_false(CaveBot.walkTo(goal, 20, {precision = 0, corridor = true}))
+    assert.equals(0, emitted)
+  end)
+
+  it("walks an explicit stair one validated step at a time on the recorded floor", function()
+    currentPosition = {x = 883, y = 1404, z = 7}
+    local stair = {x = 884, y = 1404, z = 7}
+    nExBot.PathStrategy.nativePathIsSafe = function(from, to, options)
+      assert.same(currentPosition, from)
+      assert.same(stair, to)
+      assert.is_true(options.allowGoalFloorChange)
+      assert.is_true(options.requireGoal)
+      assert.is_true(options.ignoreNonPathable)
+      return true, {1}
+    end
+    currentPosition.z = 6
+    assert.is_false(CaveBot.walkTo(stair, 20, {precision = 0, allowFloorChange = true}))
+    currentPosition.z = 7
+    assert.is_true(CaveBot.walkTo(stair, 20, {precision = 0, allowFloorChange = true}))
+    assert.equals(1, emitted)
+  end)
+
+  it("widens the Rust search after the smaller corridor does not contain a detour", function()
+    path = nil
+    PathUtils.getTile = function()
+      return {isWalkable = function() return true end}
+    end
+    local widths = {}
+    _G.nExBotRuntime = {decide = function(operation, map)
+      assert.equals("corridor_path", operation)
+      widths[#widths + 1] = map.width
+      if #widths == 1 then return {} end
+      return {1}
+    end}
+    assert.is_true(CaveBot.walkTo({x = 101, y = 100, z = 7}, 20, {precision = 0, corridor = true}))
+    assert.same({10, 18}, widths)
+    assert.equals(1, emitted)
+  end)
+
   it("checks walking distance before accepting proximity to a waypoint behind a wall", function()
     nExBot.PathStrategy.nativePathIsSafe = function() return true, {2, 1, 0} end
     assert.is_false(CaveBot.isAtWaypoint(currentPosition, {x = 101, y = 100, z = 7}, 1))

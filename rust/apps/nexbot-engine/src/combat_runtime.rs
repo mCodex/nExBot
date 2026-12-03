@@ -8,6 +8,8 @@ struct SelfHeal {
     mp: f64,
     mana: f64,
     in_pz: bool,
+    health: Option<f64>,
+    burst: Option<f64>,
     rules: Vec<SelfRule>,
 }
 
@@ -20,6 +22,56 @@ struct SelfRule {
     potion: bool,
     cost: f64,
     ready: bool,
+    condition: Option<HealCondition>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HealCondition {
+    origin: HealOrigin,
+    sign: HealSign,
+    value: f64,
+}
+
+#[derive(Deserialize)]
+enum HealOrigin {
+    #[serde(rename = "HP")]
+    Health,
+    #[serde(rename = "HP%")]
+    HealthPercent,
+    #[serde(rename = "MP")]
+    Mana,
+    #[serde(rename = "MP%")]
+    ManaPercent,
+    #[serde(rename = "burst")]
+    Burst,
+}
+
+#[derive(Deserialize)]
+enum HealSign {
+    #[serde(rename = "<")]
+    Below,
+    #[serde(rename = ">")]
+    Above,
+    #[serde(rename = "=")]
+    Equal,
+}
+
+impl HealCondition {
+    fn matches(&self, stats: &SelfHeal) -> bool {
+        let observed = match self.origin {
+            HealOrigin::Health => stats.health,
+            HealOrigin::HealthPercent => Some(stats.hp),
+            HealOrigin::Mana => Some(stats.mana),
+            HealOrigin::ManaPercent => Some(stats.mp),
+            HealOrigin::Burst => stats.burst,
+        };
+        observed.is_some_and(|observed| match self.sign {
+            HealSign::Below => observed <= self.value,
+            HealSign::Above => observed >= self.value,
+            HealSign::Equal => observed == self.value,
+        })
+    }
 }
 
 fn self_heal(input: &SelfHeal) -> Option<usize> {
@@ -31,6 +83,13 @@ fn self_heal(input: &SelfHeal) -> Option<usize> {
         if !rule.ready || input.mana < rule.cost {
             return false;
         }
+        if rule.potion && input.in_pz && input.hp > 30.0 {
+            return false;
+        }
+        if let Some(condition) = &rule.condition {
+            return condition.matches(input);
+        }
+
         let matches = |value, threshold| {
             if rule.above {
                 value >= threshold
@@ -45,7 +104,7 @@ fn self_heal(input: &SelfHeal) -> Option<usize> {
             .mp
             .is_some_and(|threshold| matches(input.mp, threshold));
         if rule.potion {
-            (!input.in_pz || input.hp <= 30.0) && (hp_matches || mp_matches)
+            hp_matches || mp_matches
         } else if rule.hp.is_some() {
             hp_matches
         } else {
@@ -228,6 +287,40 @@ mod tests {
         input["mana"] = json!(99);
         input["in_pz"] = json!(true);
         assert_eq!(decide("self_heal", input), Some(json!(0)));
+    }
+
+    #[test]
+    fn typed_heal_preserves_source_units_operators_and_missing_values() {
+        for (origin, field, level) in [
+            ("HP", "health", 800),
+            ("HP%", "hp", 40),
+            ("MP", "mana", 300),
+            ("MP%", "mp", 25),
+            ("burst", "burst", 900),
+        ] {
+            for sign in ["<", "=", ">"] {
+                for observed in [level - 1, level, level + 1] {
+                    let mut input = json!({
+                        "hp": 100, "mp": 100, "health": 2000, "mana": 1000, "in_pz": false,
+                        "rules": [{"above": false, "potion": false, "cost": 0, "ready": true,
+                            "condition": {"origin": origin, "sign": sign, "value": level}}]
+                    });
+                    input[field] = json!(observed);
+                    let expected = observed == level
+                        || (sign == "<" && observed < level)
+                        || (sign == ">" && observed > level);
+                    assert_eq!(
+                        decide("self_heal", input),
+                        Some(json!(usize::from(expected)))
+                    );
+                }
+            }
+        }
+
+        let absent = json!({"hp":100,"mp":100,"mana":1000,"in_pz":false,"rules":[
+            {"above":false,"potion":true,"cost":0,"ready":true,"condition":{"origin":"burst","sign":"<","value":1}}
+        ]});
+        assert_eq!(decide("self_heal", absent), Some(json!(0)));
     }
 
     #[test]

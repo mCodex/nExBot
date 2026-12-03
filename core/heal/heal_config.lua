@@ -2,8 +2,6 @@ local M = {}
 
 local DEFAULT_PROFILE = {
   enabled = false,
-  spellTable = {},
-  itemTable = {},
   name = nil,  -- set per profile
   Visible = true,
   Cooldown = true,
@@ -16,7 +14,7 @@ local DEFAULT_PROFILE = {
 function M.createDefaults()
   local profiles = {}
   for i = 1, 5 do
-    profiles[i] = {}
+    profiles[i] = {spellTable = {}, itemTable = {}}
     for k, v in pairs(DEFAULT_PROFILE) do
       profiles[i][k] = v
     end

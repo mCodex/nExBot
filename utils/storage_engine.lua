@@ -33,7 +33,11 @@ local function sanitize(data, schema)
     if type(v) == "table" and not (v[1] ~= nil) then
       r[k] = sanitize((type(data) == "table") and data[k] or nil, v)
     else
-      r[k] = (type(data) == "table" and data[k] ~= nil) and data[k] or deepClone(v)
+      if type(data) == "table" and data[k] ~= nil then
+        r[k] = data[k]
+      else
+        r[k] = deepClone(v)
+      end
     end
   end
   if type(data) == "table" then

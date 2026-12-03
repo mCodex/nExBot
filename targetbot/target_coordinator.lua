@@ -157,8 +157,33 @@ TargetBot.AttackController = AttackController
 -- Uses AttackStateMachine for state-based attack management.
 -- OPTIMIZED: Uses consolidated validateCreature for reduced pcall overhead
 -- ═══════════════════════════════════════════════════════════════════════════
+local followPlayerForceExpiry
+local forceFollowChaseHold
+
+TargetBot.clearForceFollow = function()
+  followPlayerForceExpiry = nil
+  if forceFollowChaseHold then
+    ChaseController.releasePrecisionMode(forceFollowChaseHold)
+    forceFollowChaseHold = nil
+  end
+end
+
+TargetBot.isForceFollowActive = function()
+  if not followPlayerForceExpiry then return false end
+  if now < followPlayerForceExpiry then return true end
+  TargetBot.clearForceFollow()
+  return false
+end
+
+local function forceFollow()
+  followPlayerForceExpiry = now + 2500
+  if not forceFollowChaseHold and ChaseController and ChaseController.requestPrecisionMode then
+    forceFollowChaseHold = ChaseController.requestPrecisionMode("force_follow")
+  end
+end
+
 TargetBot.requestAttack = function(creature, reason, force)
-  if not creature then return false end
+  if not creature or TargetBot.isForceFollowActive() then return false end
   
   -- OPTIMIZED: Use isCreatureDead helper (single pcall)
   if isCreatureDead(creature) then return false end
@@ -236,18 +261,6 @@ if EventBus then
   end)
 end
 
--- Helper to set UI status text on the right side only when changed (reduces layout churn)
-local _lastStatusRight = nil
-local function setStatusRight(text)
-  if not ui or not ui.status or not ui.status.right then return end
-  local cur = nil
-  pcall(function() cur = ui.status.right:getText() end)
-  if cur ~= text then
-    pcall(function() ui.status.right:setText(text) end)
-    _lastStatusRight = text
-  end
-end
-
 -- Generic safe setter for UI labels/widgets
 local function setWidgetTextSafe(widget, text)
   if not widget or not text then return end
@@ -256,6 +269,11 @@ local function setWidgetTextSafe(widget, text)
     if type(widget.getText) == 'function' then cur = widget:getText() end
     if cur ~= text then widget:setText(text) end
   end)
+end
+
+local ui
+local function setStatusRight(text)
+  setWidgetTextSafe(ui and ui.status and ui.status.right, text)
 end
 
 -- Event-driven hooks: mark cache dirty and optionally schedule a quick recalc
@@ -455,7 +473,7 @@ TargetBot.enforceChaseModeNow = enforceChaseModeNow
 
 -- ui
 local configWidget = UI.createWidget("NexBotProfileSelector")
-local ui = UI.createWidget("TargetBotPanel")
+ui = UI.createWidget("TargetBotPanel")
 
 ui.list = ui.listPanel.list -- shortcut
 TargetBot.targetList = ui.list
@@ -527,7 +545,7 @@ TargetBot.isCheckingVisibleMonsters = function()
 end
 
 TargetBot.isCaveBotActionAllowed = function()
-  return cavebotAllowance > now
+  return TargetBot.isForceFollowActive() or cavebotAllowance > now
 end
 
 -- ═══════════════════════════════════════════════════════════════════════════
@@ -731,7 +749,7 @@ TargetBot.canAttack = function()
   if not TargetBot.isOn or not TargetBot.isOn() then
     return false
   end
-  return true
+  return not TargetBot.isForceFollowActive()
 end
 
 TargetBot.getCurrentProfile = function()
@@ -1103,45 +1121,10 @@ local function performPendingEnableOnce()
     end)
     pendingEnableDesired = nil
   end
-  pcall(function() primeCreatureCache() end)
   invalidateCache()
   if debouncedInvalidateAndRecalc then debouncedInvalidateAndRecalc() end
   schedule(10, function() pcall(function() if type(recalculateBestTarget) == 'function' then recalculateBestTarget() end end) end)
   return true
-end
-
-local function primeCreatureCache()
-  local pos = nil
-  local Client = getClient()
-  local p = Client and Client.getLocalPlayer and Client.getLocalPlayer()
-  if p then pos = p:getPosition() end
-  if not pos then return end
-  local creatures
-  if EventTargeting and EventTargeting.getLiveMonsterCount then
-    local _, visible = EventTargeting.getLiveMonsterCount()
-    creatures = visible
-  else
-    creatures = BotCore.Creatures.getNearby(MONSTER_DETECTION_RANGE, MONSTER_DETECTION_RANGE)
-  end
-  local now = os.clock()
-  monsterCache.monsters = {}
-  monsterCache.monsterCount = 0
-  local snapshotCreatures = {}
-  for i = 1, #creatures do
-    local creature = creatures[i]
-    if targetPathfinding.isTargetableCreature and targetPathfinding.isTargetableCreature(creature) then
-      local id = creature:getId()
-      monsterCache.monsters[id] = {
-        creature = creature,
-        lastUpdate = now
-      }
-      table.insert(snapshotCreatures, { id = id, pos = creature:getPosition(), creature = creature })
-      monsterCache.monsterCount = monsterCache.monsterCount + 1
-    end
-  end
-  monsterCache.lastFullUpdate = now
-  monsterCache.dirty = false
-  monsterCache.primeSnapshot = { ts = now, pos = pos, creatures = snapshotCreatures }
 end
 
 -- Schedule multiple retries with exponential backoff to cover different load timings
@@ -1158,24 +1141,6 @@ schedule(1500, function()
   -- Startup sanity log to confirm TargetBot module loaded
   -- warn("[TargetBot] module initialized. TargetBot._removed=" .. tostring(TargetBot and TargetBot._removed) .. ", TargetBot.isOn=" .. tostring(TargetBot and TargetBot.isOn and TargetBot.isOn()))
 end)
-
--- Follow player integration state (used by target_events.lua EventBus handlers)
-local followPlayerForceMode = false
-local followPlayerForceExpiry = 0
-
-TargetBot.isForceFollowActive = function()
-  if not followPlayerForceMode then return false end
-  if now > followPlayerForceExpiry then
-    followPlayerForceMode = false
-    return false
-  end
-  return true
-end
-
-TargetBot.clearForceFollow = function()
-  followPlayerForceMode = false
-  followPlayerForceExpiry = 0
-end
 
 -- Active movement config (set by creature_attack when processing targets)
 TargetBot.ActiveMovementConfig = TargetBot.ActiveMovementConfig or {
@@ -1209,15 +1174,20 @@ targetbotMacro = macro(250, function()
     return
   end
 
-  -- Update AttackStateMachine (only when TargetBot is ON)
-  if AttackStateMachine and AttackStateMachine.update then
-    pcall(AttackStateMachine.update)
-  end
-
   -- Prevent execution before login is complete to avoid freezing
   local Client = getClient()
   local isOnline = (Client and Client.isOnline) and Client.isOnline() or (g_game and g_game.isOnline and g_game.isOnline())
   if not isOnline then return end
+
+  if TargetBot.isForceFollowActive() then
+    setStatusRight("Following Leader")
+    return
+  end
+
+  -- Update AttackStateMachine (only when TargetBot is ON)
+  if AttackStateMachine and AttackStateMachine.update then
+    pcall(AttackStateMachine.update)
+  end
 
   -- TargetBot never triggers friend-heal; keep that path dormant to save cycles
   if HealEngine and HealEngine.setFriendHealingEnabled then
@@ -1433,19 +1403,6 @@ targetbotMacro = macro(250, function()
   dangerValue = totalDanger
   setWidgetTextSafe(ui.danger.right, tostring(totalDanger))
   
-  -- PARTY HUNT: Check if force follow mode is active
-  -- When force follow is triggered and combat window expires, pause targeting to let follower catch up
-  if TargetBot.isForceFollowActive and TargetBot.isForceFollowActive() then
-    -- Allow CaveBot to walk (which triggers follow movement)
-    cavebotAllowance = now + 100
-    setStatusRight("Following Leader")
-    -- Still show target info but don't attack
-    if bestTarget.creature then
-      pcall(function() setWidgetTextSafe(ui.target.right, bestTarget.creature:getName() .. " (paused)") end)
-    end
-    return
-  end
-  
   -- Attack best target
   if bestTarget.creature and bestTarget.config then
 
@@ -1640,6 +1597,7 @@ config = Config.setup("targetbot_configs", configWidget, "json", function(name, 
   if finalEnabled then
     setStatusRight("On")
   else
+    TargetBot.clearForceFollow()
     setStatusRight("Off")
   end
 
@@ -1650,7 +1608,6 @@ config = Config.setup("targetbot_configs", configWidget, "json", function(name, 
   -- Force immediate cache refresh & recalc when enabling so existing monsters are picked up
   if finalEnabled then
     player = g_game and g_game.getLocalPlayer() or player
-    pcall(function() primeCreatureCache() end)
     invalidateCache()
     if debouncedInvalidateAndRecalc then debouncedInvalidateAndRecalc() end
     schedule(50, function() pcall(function() if type(recalculateBestTarget) == 'function' then recalculateBestTarget() end end) end)
@@ -1714,8 +1671,7 @@ TargetBot.__internals = {
   setStatusRight = setStatusRight,
   targetbotMacro = targetbotMacro,
   setAllowance = function(v) cavebotAllowance = v end,
-  followPlayerForceMode = false,
-  followPlayerForceExpiry = 0
+  forceFollow = forceFollow
 }
 
 -- End of TargetBot module

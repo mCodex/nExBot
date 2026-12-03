@@ -71,6 +71,44 @@ describe("HealEngine", function()
   end)
 
   describe("planSelf()", function()
+    it("preserves units and operators in Lua and prepares the same rule for Rust", function()
+      local resolver = require("core.heal.spell_resolver")
+      local previousRuntime = _G.nExBotRuntime
+      local cases = {
+        {"HP", 800, "currentHealth", 799, 800, 801},
+        {"HP%", 40, "hp", 39, 40, 41},
+        {"MP", 300, "currentMana", 299, 300, 301},
+        {"MP%", 25, "mp", 24, 25, 26},
+        {"burst", 900, "burst", 899, 900, 901},
+      }
+      for _, data in ipairs(cases) do
+        for _, sign in ipairs({"<", "=", ">"}) do
+          local origin, threshold, field = data[1], data[2], data[3]
+          local trigger = {origin = origin, sign = sign, value = threshold, spell = "exura", item = 283, cost = 0}
+          for _, potion in ipairs({false, true}) do
+            HealEngine.configure({ selfSpells = not potion, potions = potion })
+            if potion then
+              HealEngine.setCustomPotions(resolver.convertPotionsToEngineFormat({trigger}))
+            else
+              HealEngine.setCustomSpells(resolver.convertSpellsToEngineFormat({trigger}))
+            end
+            for index = 4, 6 do
+              local snap = {hp = 100, mp = 100, currentHealth = 2000, currentMana = 1000, inPz = false}
+              snap[field] = data[index]
+              local expected = index == 5 or (sign == "<" and index == 4) or (sign == ">" and index == 6)
+              _G.nExBotRuntime = {decide = function(operation, payload)
+                assert.equals("self_heal", operation)
+                assert.same({origin = origin, sign = sign, value = threshold}, payload.rules[1].condition)
+                -- Returning nil emulates an older native build without typed conditions.
+              end}
+              assert.equals(expected, HealEngine.planSelf(snap) ~= nil)
+            end
+          end
+        end
+      end
+      _G.nExBotRuntime = previousRuntime
+    end)
+
     it("returns nil when no spells or potions configured", function()
       local action = HealEngine.planSelf({ hp = 30, mp = 50, inPz = false })
       assert.is_nil(action)

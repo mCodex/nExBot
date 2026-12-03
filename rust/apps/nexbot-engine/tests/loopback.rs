@@ -117,6 +117,35 @@ fn engine_accepts_only_the_rendezvous_and_completes_a_native_probe_reply() {
 }
 
 #[test]
+fn cancelled_probe_ack_keeps_connection_open() {
+    let (engine, _, endpoint, token, _) = spawn("cancelled-probe", None);
+    let (mut client, _) = connect(endpoint).unwrap();
+    for frame in [
+        json!({"type":"hello","protocol":1,"bridge_version":env!("CARGO_PKG_VERSION"),"path_probe":true,"token":token}),
+        json!({"type":"snapshot","sequence":1,"position":{"x":60,"y":100,"z":7}}),
+        json!({"type":"move","sequence":2,"position":{"x":61,"y":100,"z":7}}),
+        json!({"type":"ack","sequence":3,"id":1,"path_result":0}),
+        json!({"type":"move","sequence":4,"position":{"x":62,"y":100,"z":7}}),
+    ] {
+        let expect_reply = matches!(frame["type"].as_str(), Some("hello" | "snapshot"));
+        client.send(Message::text(frame.to_string())).unwrap();
+        if expect_reply {
+            assert!(client.read().unwrap().is_text());
+        }
+    }
+    client.send(Message::Ping(Vec::new().into())).unwrap();
+    assert!(matches!(client.read().unwrap(), Message::Pong(_)));
+    client.close(None).unwrap();
+    let output = engine.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(
+        !String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("nexbot-ipc-health-v1")
+    );
+}
+
+#[test]
 fn rejects_browser_origins_and_consumes_invalid_handshakes() {
     let (engine, path, endpoint, _, _) = spawn("origin", None);
     let mut request = endpoint.into_client_request().unwrap();
@@ -261,4 +290,17 @@ fn service_recovers_a_stale_session_and_advertises_again_after_disconnect() {
     engine.kill().unwrap();
     engine.wait().unwrap();
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn tactical_replay_checks_decisions_and_reports_series() {
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tactical.jsonl");
+    let outcome = Command::new(env!("CARGO_BIN_EXE_nexbot-engine"))
+        .args(["replay", fixture, "2"])
+        .output()
+        .unwrap();
+    assert!(outcome.status.success(), "{:?}", outcome.stderr);
+    let report = String::from_utf8(outcome.stdout).unwrap();
+    assert_eq!(report.lines().count(), 30);
+    assert!(report.contains("operation=target_rank series=5 samples=2"));
 }

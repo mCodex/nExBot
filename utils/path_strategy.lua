@@ -449,12 +449,16 @@ function PathStrategy.nativePathIsSafe(startPos, goalPos, opts)
       return false, nativePath, i
     end
     probe = applyOff(probe, off)
-    if isFC(probe) then
+    local atGoal = probe.x == goalPos.x and probe.y == goalPos.y and probe.z == goalPos.z
+    if isFC(probe) and not (opts and opts.allowGoalFloorChange and atGoal and i == #nativePath) then
       return false, nativePath, i
     end
     if not PU().isTileWalkable(probe) then
       return false, nativePath, i
     end
+  end
+  if opts and opts.requireGoal and (probe.x ~= goalPos.x or probe.y ~= goalPos.y or probe.z ~= goalPos.z) then
+    return false, nativePath, nil
   end
   return true, nativePath, nil
 end

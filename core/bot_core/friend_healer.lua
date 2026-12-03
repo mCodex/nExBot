@@ -47,10 +47,7 @@ FriendHealerEnhanced.VERSION = "3.0.1"
 
 -- CONSTANTS
 
-local SELF_CRITICAL_HP = 30      -- Below this: NEVER heal friends
 local SELF_LOW_HP = 50           -- Below this: NEVER heal friends
-local FRIEND_CRITICAL_HP = 30    -- Friend emergency threshold
-local FRIEND_LOW_HP = 50         -- Friend needs urgent help
 local HEAL_COOLDOWN_MS = 1000    -- Minimum time between heals
 local POTION_COOLDOWN_MS = 1000  -- Potion exhaustion
 local RUNE_COOLDOWN_MS = 1000    -- Rune exhaustion
@@ -177,31 +174,6 @@ local function getSelfMpPercent()
   return 100
 end
 
--- Check if we should heal friend (safety first)
-local function shouldHealFriend(selfHpPercent, friendHpPercent)
-  -- RULE 1: Self is critical - NEVER heal friends
-  if selfHpPercent < SELF_CRITICAL_HP then
-    return false, "self_critical"
-  end
-  
-  -- RULE 2: Self is low - NEVER heal friends
-  if selfHpPercent < SELF_LOW_HP then
-    return false, "self_low"
-  end
-  
-  -- RULE 3: Friend is critical - ALWAYS help
-  if friendHpPercent < FRIEND_CRITICAL_HP then
-    return true, "friend_critical"
-  end
-  
-  -- RULE 4: Friend is low - Help them
-  if friendHpPercent < FRIEND_LOW_HP then
-    return true, "friend_low"
-  end
-  
-  return true, "normal"
-end
-
 -- Check if creature matches friend conditions (improved with SafeCreature module)
 -- Vocation short-code to condition key mapping (DRY: single map, no if-chains)
 local VOC_CONDITION_MAP = {
@@ -271,27 +243,18 @@ end
 local function countFriendsInRange(config, maxRange)
   local count = 0
   local spectators = getSpectators and getSpectators() or {}
-  
-  for _, spec in ipairs(spectators) do
-    -- Safely check if player
-    local okPlayer, isPlayer = pcall(function() return spec:isPlayer() end)
-    local okLocal, isLocal = pcall(function() return spec:isLocalPlayer() end)
-    
-    if okPlayer and isPlayer and (not okLocal or not isLocal) then
-      local okHp, hp = pcall(function() return spec:getHealthPercent() end)
-      local okPos, pos = pcall(function() return spec:getPosition() end)
-      
-      if okHp and hp then
-        local dist = (okPos and pos and distanceFromPlayer) and distanceFromPlayer(pos) or 99
-        local isFriendMatch = isFriend(spec, config)
-        
-        if isFriendMatch and dist <= maxRange and hp < (config.settings and config.settings.healAt or 80) then
-          count = count + 1
-        end
+  local playerPos = player and player:getPosition()
+  local healAt = config.settings and config.settings.healAt or 80
+
+  for _, creature in ipairs(spectators) do
+    if isFriend(creature, config) then
+      local hp, pos = SC.getHealthPercent(creature), SC.getPosition(creature)
+      if hp and hp > 0 and hp < healAt and pos and (not playerPos or playerPos.z == pos.z)
+        and distanceFromPlayer and distanceFromPlayer(pos) <= maxRange then
+        count = count + 1
       end
     end
   end
-  
   return count
 end
 
@@ -320,187 +283,102 @@ end
 --   config.settings.minPlayerHp - Min self HP% to help friends
 --   config.settings.minPlayerMp - Min self MP% to help friends
 --
--- Build ally spell list from config flags
-local function buildAllySpellList(config, healAt, granSioAt, tioSioAt, distance)
-  local list = {}
-  if config.customSpell and config.customSpellName and distance <= 7 then
-    list[#list + 1] = {name = config.customSpellName, key = config.customSpellName:lower(), hp = healAt, mpCost = 100, cd = 1100, prio = 1}
+local spellRules = {
+  useGranSio = {name = "exura gran sio", cost = 140, threshold = "granSioAt", default = 40},
+  useTioSio = {name = "exura tio sio", cost = 120, threshold = "tioSioAt", default = 65},
+  useSio = {name = "exura sio", cost = 100},
+  customSpell = {cost = 100},
+}
+
+local function priorities(config)
+  if config.priorities then return config.priorities end
+
+  local enabled = {}
+  for _, kind in ipairs({"customSpell", "useGranSio", "useTioSio", "useSio", "useMasRes", "useHealthItem", "useManaItem"}) do
+    if config[kind] then enabled[#enabled + 1] = {kind = kind, name = config.customSpellName} end
   end
-  if config.useGranSio and distance <= 7 then
-    list[#list + 1] = {name = "exura gran sio", key = "exura_gran_sio", hp = granSioAt, mpCost = 140, cd = 1100, prio = 2}
-  end
-  if config.useTioSio and distance <= 7 then
-    list[#list + 1] = {name = "exura tio sio", key = "exura_tio_sio", hp = tioSioAt, mpCost = 120, cd = 1100, prio = 3}
-  end
-  if config.useSio and distance <= 7 then
-    list[#list + 1] = {name = "exura sio", key = "exura_sio", hp = healAt, mpCost = 100, cd = 1100, prio = 4}
-  end
-  return list
+  return enabled
 end
 
-local function planAllyWithRust(friend, friendName, hp, distance, config, input)
-  if not nExBotRuntime or not nExBotRuntime.decide then return false end
+function FriendHealerEnhanced.planHealAction(friend, hp, config, nearbyHurt)
+  if not friend or not config or not hp or hp <= 0 then return end
 
   local settings = config.settings or {}
+  local selfHp, selfMp = getSelfHpPercent(), getSelfMpPercent()
+  local minHp, minMp = settings.minPlayerHp or 80, settings.minPlayerMp or 50
+  if selfHp < math.max(minHp, SELF_LOW_HP) or selfMp < minMp then return end
+
+  local name = SC.getName(friend)
+  local pos = SC.getPosition(friend)
+  local playerPos = player and player:getPosition()
+  if not name or not pos or (playerPos and playerPos.z ~= pos.z) then return end
+
+  local distance = distanceFromPlayer and distanceFromPlayer(pos) or 99
+  local okShoot, canShoot = pcall(function() return friend:canShoot() end)
+  local sight = not okShoot or canShoot == true
+  local manaAvailable = (BotCore.Stats and BotCore.Stats.getMp) and BotCore.Stats.getMp() or (mana and mana()) or 0
   local healAt = settings.healAt or 80
+  local spellsReady = not isHealingGroupOnCooldown()
+  local urgency = calculateUrgency(hp, distance)
+  local friendsNeedingHeal = nearbyHurt
+  local native = nExBotRuntime and nExBotRuntime.decide
   local rules, actions = {}, {}
+
   local function add(action, threshold, range, cost, available, minFriends)
-    actions[#actions + 1] = action
     rules[#rules + 1] = {
       action = action.type, threshold = threshold, range = range, cost = cost,
       ready = not not available, min_friends = minFriends or 0
     }
+    actions[#actions + 1] = action
   end
 
-  local spellsReady = not isHealingGroupOnCooldown()
-  local urgency = calculateUrgency(hp, distance)
-  for _, spell in ipairs(buildAllySpellList(config, healAt, settings.granSioAt or 40, settings.tioSioAt or 65, distance)) do
-    add({type = "spell", spell = spell.name, targetName = friendName, manaCost = spell.mpCost,
-      urgency = urgency, source = "healEngine"}, spell.hp, 7, spell.mpCost, spellsReady
-      and not (getSpellCoolDown and getSpellCoolDown(spell.name)))
+  for _, priority in ipairs(priorities(config)) do
+    local kind = priority.kind
+    local spell = spellRules[kind]
+    if spell then
+      local spellName = spell.name or priority.name
+      if spellName and spellName ~= "" then
+        local threshold = (spell.threshold and (settings[spell.threshold] or spell.default)) or healAt
+        add({type = "spell", spell = spellName, targetName = name, manaCost = spell.cost,
+          urgency = urgency, source = "healEngine"}, threshold, 7, spell.cost,
+          spellsReady and not (getSpellCoolDown and getSpellCoolDown(spellName)))
+      end
+    elseif kind == "useMasRes" and spellsReady and hp < healAt and distance <= 7 and manaAvailable >= 150 then
+      if not friendsNeedingHeal then friendsNeedingHeal = countFriendsInRange(config, 7) end
+      add({type = "area_spell", spell = "exura gran mas res", manaCost = 150, friendCount = friendsNeedingHeal,
+        urgency = urgency, source = "masRes"}, healAt, 7, 150, true, settings.masResPlayers or 2)
+    elseif kind == "useHealthItem" then
+      add({type = "rune", runeId = settings.healthItem or RUNE_IDS.ULTIMATE_HEALING,
+        target = friend, name = name, urgency = urgency, source = "healthItem"},
+        healAt, settings.itemRange or 6, 0, not isRuneOnCooldown())
+    elseif kind == "useManaItem" and config.manaFriends and config.manaFriends[name] then
+      add({type = "mana_potion", potionId = settings.manaItem or POTION_IDS.GREAT_MANA,
+        target = friend, name = name, source = "manaItem"}, 0, 1, 0, not isPotionOnCooldown())
+    end
   end
 
-  local friendsNeedingHeal = 0
-  if config.useMasRes and hp < healAt and spellsReady then
-    friendsNeedingHeal = countFriendsInRange(config, 7)
-    add({type = "area_spell", spell = "exura gran mas res", manaCost = 150, friendCount = friendsNeedingHeal,
-      urgency = urgency, source = "masRes"}, healAt, 7, 150, true, settings.masResPlayers or 2)
-  end
-  if config.useHealthItem then
-    add({type = "rune", runeId = settings.healthItem or RUNE_IDS.ULTIMATE_HEALING,
-      target = friend, name = friendName, urgency = urgency, source = "healthItem"},
-      healAt, settings.itemRange or 6, 0, not isRuneOnCooldown())
-  end
-  if config.useManaItem and config.manaFriends and config.manaFriends[friendName] then
-    add({type = "mana_potion", potionId = settings.manaItem or POTION_IDS.GREAT_MANA,
-      target = friend, name = friendName, source = "manaItem"}, 0, 1, 0, not isPotionOnCooldown())
+  if #rules == 0 then return end
+  if native then
+    local selected = native("ally_heal", {
+      self_hp = selfHp, self_mp = selfMp, min_hp = minHp, min_mp = minMp,
+      mana = manaAvailable, hp = hp, distance = distance, can_shoot = sight,
+      friends_needing_heal = friendsNeedingHeal or 0, rules = rules
+    })
+    if selected == 0 then return end
+    if actions[selected] then return actions[selected] end
   end
 
-  if #rules == 0 then return true end
-  local okShoot, canShoot = pcall(function() return friend:canShoot() end)
-  input.mana = (BotCore.Stats and BotCore.Stats.getMp) and BotCore.Stats.getMp() or (mana and mana()) or 0
-  input.hp, input.distance = hp, distance
-  input.can_shoot = not okShoot or canShoot == true
-  input.friends_needing_heal = friendsNeedingHeal
-  input.rules = rules
-  local selected = nExBotRuntime.decide("ally_heal", input)
-  if selected == 0 then return true end
-  local action = actions[selected]
-  return action ~= nil, action
-end
-
-function FriendHealerEnhanced.planHealAction(friend, friendHp, config)
-  if not friend or not config then return nil end
-  
-  local settings = config.settings or {}
-  local selfHp = getSelfHpPercent()
-  local selfMp = getSelfMpPercent()
-  
-  -- Safely get friend properties
-  local okName, friendName = pcall(function() return friend:getName() end)
-  local okPos, friendPos = pcall(function() return friend:getPosition() end)
-  if not okName or not friendName then return nil end
-  
-  local distance = (okPos and friendPos and distanceFromPlayer) and distanceFromPlayer(friendPos) or 99
-  
-  local playerPos = player and player:getPosition()
-  if playerPos and friendPos and playerPos.z ~= friendPos.z then return nil end
-  if not friendHp or friendHp <= 0 then return nil end
-
-  local decided, action = planAllyWithRust(friend, friendName, friendHp, distance, config, {
-    self_hp = selfHp, self_mp = selfMp, min_hp = settings.minPlayerHp or 80, min_mp = settings.minPlayerMp or 50
-  })
-  if decided then return action end
-
-  -- Config values from UI
-  local healAt = settings.healAt or 80
-  local granSioAt = settings.granSioAt or 40
-  local tioSioAt = settings.tioSioAt or 65
-  local itemRange = settings.itemRange or 6
-  local masResPlayers = settings.masResPlayers or 2
-  local minSelfHp = settings.minPlayerHp or 80
-  local minSelfMp = settings.minPlayerMp or 50
-  local healthItemId = settings.healthItem or RUNE_IDS.ULTIMATE_HEALING
-  local manaItemId = settings.manaItem or POTION_IDS.GREAT_MANA
-  
-  -- Safety check - self first
-  local shouldHeal, reason = shouldHealFriend(selfHp, friendHp)
-  if not shouldHeal then
-    return nil
-  end
-  
-  -- Check minimum self requirements from UI
-  if selfHp < minSelfHp or selfMp < minSelfMp then
-    return nil
-  end
-  
-  -- ========== DELEGATE SPELL SELECTION TO HEALENGINE ==========
-  -- Build spell list from config priorities and let HealEngine pick the best
-  if HealEngine and HealEngine.evaluateAlly then
-    local spellList = buildAllySpellList(config, healAt, granSioAt, tioSioAt, distance)
-    if #spellList > 0 then
-      local engineAction = HealEngine.evaluateAlly(friend, friendHp, spellList)
-      if engineAction then
-        return {
-          type = "spell",
-          spell = engineAction.spell or engineAction.name,
-          targetName = friendName,
-          manaCost = engineAction.mana or 100,
-          urgency = calculateUrgency(friendHp, distance),
-          source = "healEngine"
-        }
+  for index, rule in ipairs(rules) do
+    if rule.ready and distance <= rule.range and manaAvailable >= rule.cost then
+      local action = rule.action
+      if action == "mana_potion"
+        or (action == "spell" and sight and hp <= rule.threshold)
+        or (action == "rune" and sight and hp < rule.threshold)
+        or (action == "area_spell" and friendsNeedingHeal >= rule.min_friends) then
+        return actions[index]
       end
     end
   end
-  
-  -- ========== EXURA GRAN MAS RES (area heal, requires min players) ==========
-  if config.useMasRes and friendHp < healAt then
-    local friendsNeedingHeal = countFriendsInRange(config, 7)
-    if friendsNeedingHeal >= masResPlayers then
-      if not isHealingGroupOnCooldown() then
-        return {
-          type = "area_spell",
-          spell = "exura gran mas res",
-          manaCost = 150,
-          friendCount = friendsNeedingHeal,
-          urgency = calculateUrgency(friendHp, distance),
-          source = "masRes"
-        }
-      end
-    end
-  end
-  
-  -- ========== HEALTH ITEM / UH RUNE (hotkey-style) ==========
-  if config.useHealthItem and friendHp < healAt then
-    local okShoot, canShoot = pcall(function() return friend:canShoot() end)
-    if not isRuneOnCooldown() and distance <= itemRange and (not okShoot or canShoot) then
-      return {
-        type = "rune",
-        runeId = healthItemId,
-        target = friend,
-        name = friendName,
-        urgency = calculateUrgency(friendHp, distance),
-        source = "healthItem"
-      }
-    end
-  end
-  
-  -- ========== MANA ITEM (for supporting mage friends) ==========
-  if config.useManaItem then
-    if config.manaFriends and config.manaFriends[friendName] then
-      if not isPotionOnCooldown() and distance <= 1 then
-        return {
-          type = "mana_potion",
-          potionId = manaItemId,
-          target = friend,
-          name = friendName,
-          source = "manaItem"
-        }
-      end
-    end
-  end
-  
-  return nil
 end
 
 -- Execute a planned healing action (with hotkey-style support)
@@ -568,71 +446,60 @@ end
 
 -- MAIN TICK AND SCANNING
 
--- Find best friend to heal from spectators (improved with safe API calls)
+-- Reuse the same spectator observations for target choice and area healing.
 function FriendHealerEnhanced.findBestTarget(config)
-  local spectators = getSpectators and getSpectators() or {}
   local selfHp = getSelfHpPercent()
-  local bestTarget = nil
-  local bestUrgency = 0
-  local candidates, targets
-  if nExBotRuntime and nExBotRuntime.decide then
-    candidates, targets = {}, {}
-  end
+  if selfHp < SELF_LOW_HP then return end
 
-  for _, spec in ipairs(spectators) do
-    -- Safely check if this is a friend
-    local isFriendMatch, customHp = isFriend(spec, config)
-    if isFriendMatch then
-      -- Safely get creature properties
-      local okHp, hp = pcall(function() return spec:getHealthPercent() end)
-      local okPos, pos = pcall(function() return spec:getPosition() end)
-      local okName, name = pcall(function() return spec:getName() end)
-      local okShoot, canShoot = pcall(function() return spec:canShoot() end)
-      
-      -- Skip if we can't get basic info
-      if okHp and okName and hp and name then
-        local dist = (okPos and pos and distanceFromPlayer) and distanceFromPlayer(pos) or 99
-        
-        local healThreshold = customHp or config.settings and config.settings.healAt or 80
-        local canReach = not okShoot or canShoot
-        if candidates then
-          candidates[#candidates + 1] = {hp = hp, threshold = healThreshold, distance = dist,
-            can_shoot = not not canReach}
-          targets[#targets + 1] = {creature = spec, name = name, hp = hp, distance = dist,
-            urgency = calculateUrgency(hp, dist), customHp = customHp}
-        end
+  local native = nExBotRuntime and nExBotRuntime.decide
+  local spectators = getSpectators and getSpectators() or {}
+  local settings = config.settings or {}
+  local healAt = settings.healAt or 80
+  local playerPos = player and player:getPosition()
+  local nearbyHurt = 0
+  local candidates, targets = {}, {}
 
-        if dist <= 7 and canReach then
-          
-          if hp < healThreshold then
-            local shouldHeal = shouldHealFriend(selfHp, hp)
-            if shouldHeal then
-              local urgency = calculateUrgency(hp, dist)
-              if urgency > bestUrgency then
-                bestTarget = {
-                  creature = spec,
-                  name = name,
-                  hp = hp,
-                  distance = dist,
-                  urgency = urgency,
-                  customHp = customHp
-                }
-                bestUrgency = urgency
-              end
+  for _, creature in ipairs(spectators) do
+    local matched, customHp = isFriend(creature, config)
+    if matched then
+      local hp = SC.getHealthPercent(creature)
+      local name = SC.getName(creature)
+      local pos = SC.getPosition(creature)
+      if hp and hp > 0 and name and pos and (not playerPos or playerPos.z == pos.z) then
+        local distance = distanceFromPlayer and distanceFromPlayer(pos) or 99
+        if distance <= 7 then
+          if hp < healAt then nearbyHurt = nearbyHurt + 1 end
+          local threshold = customHp or healAt
+          if hp < threshold then
+            local okShoot, canShoot = pcall(function() return creature:canShoot() end)
+            if not okShoot or canShoot then
+              candidates[#candidates + 1] = {hp = hp, threshold = threshold, distance = distance, can_shoot = true}
+              targets[#targets + 1] = {creature = creature, name = name, hp = hp, distance = distance, customHp = customHp}
             end
           end
         end
       end
     end
   end
-  
-  if candidates then
-    if #candidates == 0 then return nil end
-    local selected = nExBotRuntime.decide("ally_target", {self_hp = selfHp, candidates = candidates})
-    if selected == 0 then return nil end
-    if selected and targets[selected] then return targets[selected] end
+
+  if #candidates == 0 then return nil, nearbyHurt end
+  local selected
+  if native then
+    selected = native("ally_target", {self_hp = selfHp, candidates = candidates})
+    if selected == 0 then return nil, nearbyHurt end
   end
-  return bestTarget
+  if not targets[selected] then
+    local maxUrgency = 0
+    for index, candidate in ipairs(candidates) do
+      local urgency = calculateUrgency(candidate.hp, candidate.distance)
+      if urgency > maxUrgency then
+        selected, maxUrgency = index, urgency
+      end
+    end
+  end
+  local target = targets[selected]
+  if target then target.urgency = calculateUrgency(target.hp, target.distance) end
+  return target, nearbyHurt
 end
 
 -- Main tick function (improved with safe getters)
@@ -646,7 +513,7 @@ function FriendHealerEnhanced.tick()
     if _state.bestTarget and _state.bestTarget.creature then
       -- Safely get current HP
       local ok, hp = pcall(function() return _state.bestTarget.creature:getHealthPercent() end)
-      if ok and hp and hp < 100 then
+      if ok and hp and hp < 100 and isFriend(_state.bestTarget.creature, _state.config) then
         local action = FriendHealerEnhanced.planHealAction(
           _state.bestTarget.creature,
           hp,
@@ -660,14 +527,15 @@ function FriendHealerEnhanced.tick()
   _state.lastScan = currentTime
   
   -- Find best target
-  local bestTarget = FriendHealerEnhanced.findBestTarget(_state.config)
+  local bestTarget, nearbyHurt = FriendHealerEnhanced.findBestTarget(_state.config)
   _state.bestTarget = bestTarget
   
   if bestTarget then
     local action = FriendHealerEnhanced.planHealAction(
       bestTarget.creature,
       bestTarget.hp,
-      _state.config
+      _state.config,
+      nearbyHurt
     )
     return FriendHealerEnhanced.executeAction(action)
   end
@@ -734,7 +602,7 @@ function FriendHealerEnhanced.setupEventListeners()
     if shouldReact and not nativeReady() then
       -- React with minimal delay for responsiveness
       schedule(15, function()
-        if not safeIsDead(creature) then
+        if _state.enabled and _state.config and not safeIsDead(creature) and isFriend(creature, _state.config) then
           local currentHp = safeGetHpPercent(creature) or percent
           local action = FriendHealerEnhanced.planHealAction(creature, currentHp, _state.config)
           FriendHealerEnhanced.executeAction(action)
@@ -777,7 +645,7 @@ function FriendHealerEnhanced.setupEventListeners()
     -- React to significant drops
     if not nativeReady() and drop >= 10 and percent < 70 then
       schedule(25, function()
-        if not safeIsDead(creature) then
+        if _state.enabled and _state.config and not safeIsDead(creature) and isFriend(creature, _state.config) then
           local currentHp = safeGetHpPercent(creature) or percent
           local action = FriendHealerEnhanced.planHealAction(creature, currentHp, _state.config)
           FriendHealerEnhanced.executeAction(action)
@@ -811,6 +679,7 @@ function FriendHealerEnhanced.setupEventListeners()
       local name = safeGetName(creature)
       if name then
         _state.friends[name] = nil
+      if _state.bestTarget and _state.bestTarget.name == name then _state.bestTarget = nil end
       end
     end
   end, 30)
@@ -819,13 +688,15 @@ end
 -- PUBLIC API
 
 function FriendHealerEnhanced.init(config)
-  _state.config = config
+  FriendHealerEnhanced.setConfig(config)
   _state.enabled = true
   FriendHealerEnhanced.setupEventListeners()
 end
 
 function FriendHealerEnhanced.setConfig(config)
   _state.config = config
+  _state.bestTarget = nil
+  _state.lastScan = 0
 end
 
 function FriendHealerEnhanced.setEnabled(enabled)

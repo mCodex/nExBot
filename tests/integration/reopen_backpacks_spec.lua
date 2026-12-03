@@ -14,7 +14,9 @@ local function client(root, options)
     timers[#timers + 1] = {at = clock + ms, fn = fn}
   end
   local function widget()
-    return setmetatable({}, {__index = function() return noop end})
+    return setmetatable({
+      setChecked = function(self, checked) self.checked = checked end,
+    }, {__index = function() return noop end})
   end
   for _, id in ipairs({"setupBtn", "openAll", "closeAll", "reopenAll", "maximizeAll",
                        "minimizeAll", "purseSwitch", "autoMinSwitch"}) do sidebar[id] = widget() end
@@ -93,6 +95,7 @@ local function client(root, options)
   local env = setmetatable({
     nExBot = {isOpenTibiaBR = not options.v8, paths = {core = "core"}, Shared = {deepClone = function(v) return v end, getClient = noop}},
     nExBotRuntime = options.runtime,
+    removeEvent = noop,
     storage = {containerPanel = {autoMinimize = false, purse = options.purse ~= nil and not options.skipPurse, containerList = options.rules or {}, sortEnabled = options.rules ~= nil}},
     RustBridge = {observeReopen = options.observeReopen},
     g_game = game, g_clock = {millis = function() return clock end},
@@ -118,6 +121,7 @@ local function client(root, options)
     if setfenv then return setfenv(assert(loadstring(source, path)), env) end
     return assert(load(source, path, "t", env))
   end
+  if options.setupStorage then options.setupStorage(env) end
   env.load(env.g_resources.readFileContents("core/Containers.lua"), "Containers.lua")()
   local function run()
     local steps = 0
@@ -134,6 +138,56 @@ local function client(root, options)
   end
   return sidebar, run, requests, opened, warnings, sortTick
 end
+
+describe("Container Panel options", function()
+  it("restores all three toggles after reopening the character database", function()
+    local saved
+    local function clone(value)
+      if type(value) ~= "table" then return value end
+      local copy = {}
+      for key, child in pairs(value) do copy[key] = clone(child) end
+      return copy
+    end
+    local function setupStorage(env)
+      local player = {getName = function() return "Test Character" end}
+      env.player = player
+      env.g_game.getLocalPlayer = function() return player end
+      env.nExBot.Shared.deepClone = clone
+      env.modules = {game_bot = {contentsPanel = {config = {
+        getCurrentOption = function() return {text = "nExBot"} end,
+      }}}}
+      env.json = {
+        encode = clone,
+        decode = clone,
+      }
+      env.g_resources.fileExists = function() return saved ~= nil end
+      env.g_resources.directoryExists = function() return true end
+      env.g_resources.writeFileContents = function(_, data)
+        saved = clone(data)
+        return true
+      end
+      local readFile = env.g_resources.readFileContents
+      env.g_resources.readFileContents = function(path)
+        if path:match("CharacterDB%.json$") then return saved end
+        return readFile(path)
+      end
+      for _, path in ipairs({"utils/storage_engine.lua", "core/character_db.lua"}) do
+        env.load(readFile(path), path)()
+      end
+      env.CharacterDB.set("containers._migrated", true)
+    end
+
+    local ui = client(nil, {setupStorage = setupStorage})
+    ui.openAll:onClick()
+    ui.purseSwitch:onClick()
+    ui.autoMinSwitch:onClick()
+
+    local reloaded = client(nil, {setupStorage = setupStorage})
+    assert.is_true(reloaded.openAll.checked)
+    assert.is_false(reloaded.purseSwitch.checked)
+    assert.is_false(reloaded.autoMinSwitch.checked)
+  end)
+end)
 
 describe("Reopen All", function()
   it("opens bags on equipped slots, including extended slots when the back slot is empty", function()

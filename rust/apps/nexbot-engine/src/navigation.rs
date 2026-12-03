@@ -70,23 +70,30 @@ pub fn choose_target(
     current: Option<u32>,
     candidates: &[TargetCandidate],
 ) -> Option<u32> {
-    let eligible = |candidate: &&TargetCandidate| {
-        candidate.priority > 0 && player.distance(candidate.position).is_some()
-    };
-    let best = candidates.iter().filter(eligible).max_by_key(|candidate| {
+    let rank = |candidate: &TargetCandidate| {
         (
             candidate.priority,
             candidate.sight,
             std::cmp::Reverse(candidate.cost),
             std::cmp::Reverse(candidate.id),
         )
-    })?;
+    };
+    let mut best = None;
+    let mut active = None;
+    for candidate in candidates {
+        if candidate.priority <= 0 || player.z != candidate.position.z {
+            continue;
+        }
+        if best.is_none_or(|previous| rank(candidate) >= rank(previous)) {
+            best = Some(candidate);
+        }
+        if active.is_none() && Some(candidate.id) == current {
+            active = Some(candidate);
+        }
+    }
 
-    if let Some(active) = candidates
-        .iter()
-        .filter(eligible)
-        .find(|candidate| Some(candidate.id) == current)
-    {
+    let best = best?;
+    if let Some(active) = active {
         let threshold = match active.hp {
             0..=14 => 75,
             15..=29 => 40,

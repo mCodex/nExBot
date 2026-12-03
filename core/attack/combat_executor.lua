@@ -1,30 +1,46 @@
 local M = {}
 
+local function tryUse(deps, method, item, target, runeId)
+  if not method then return nil end
+  local finishObservation = deps.observeRuneDispatch and deps.observeRuneDispatch(runeId, target)
+  local ok, result = pcall(method, item, target)
+  local observed = finishObservation and finishObservation()
+  if ok and result == false then return false end
+  if observed then return true end
+  if ok then return result == true or not finishObservation end
+end
+
 function M.useRuneOnTarget(runeId, target, deps)
-  if deps.useWith and target then
-    local ok = pcall(deps.useWith, runeId, target)
-    if ok then return true end
-  end
+  if not target then return false end
 
-  if deps.g_game and deps.g_game.useInventoryItemWith then
-    local ok = pcall(deps.g_game.useInventoryItemWith, runeId, target)
-    if ok then return true end
-  end
+  local accepted = tryUse(deps, deps.useWith, runeId, target, runeId)
+  if accepted ~= nil then return accepted end
 
-  if deps.SafeCall and deps.SafeCall.findItem then
-    local rune = deps.SafeCall.findItem(runeId)
-    if rune then
-      if deps.Client and deps.Client.useWith then
-        local ok = pcall(deps.Client.useWith, rune, target)
-        if ok then return true end
-      elseif deps.g_game and deps.g_game.useWith then
-        local ok = pcall(deps.g_game.useWith, rune, target)
-        if ok then return true end
-      end
-    end
-  end
+  local game = deps.g_game
+  accepted = tryUse(deps, game and game.useInventoryItemWith, runeId, target, runeId)
+  if accepted ~= nil then return accepted end
 
-  return false
+  local rune = deps.SafeCall and deps.SafeCall.findItem and deps.SafeCall.findItem(runeId)
+  if not rune then return false end
+
+  local clientUse = deps.Client and deps.Client.useWith
+  accepted = tryUse(deps, clientUse, rune, target, runeId)
+  if accepted ~= nil then return accepted end
+  return tryUse(deps, game and game.useWith, rune, target, runeId) == true
+end
+
+function M.runeCooldownKey(runeId)
+  return tostring(runeId)
+end
+
+function M.dispatchRune(category, runeId, target, deps)
+  if not M.useRuneOnTarget(runeId, target, deps) then return false end
+
+  -- Legacy void APIs acknowledge local dispatch only.
+  if deps.stamp then deps.stamp(M.runeCooldownKey(runeId)) end
+  if deps.applyGlobalBackoff then deps.applyGlobalBackoff(deps.GLOBAL_CAST_BACKOFF or 250) end
+  deps.recordAttackAction(category, runeId)
+  return true
 end
 
 function M.attemptSpellCast(entry, context, deps)
@@ -44,15 +60,12 @@ function M.attemptSpellCast(entry, context, deps)
     if ok == false then return false end
   end
 
-  local beforeTs = deps.SpellCastTable and deps.SpellCastTable[spellKey] and deps.SpellCastTable[spellKey].t or 0
-  if state then state.lastAttemptAt = deps.nowMs() end
-
   if deps.cast(spellKey, math.max(cdMs, 100)) == false then return false end
 
   local globalBackoff = deps.GLOBAL_CAST_BACKOFF or 250
   local failedBackoff = deps.FAILED_CAST_BACKOFF or 350
 
-  deps.confirmSpellCast(spellKey, beforeTs, function()
+  deps.confirmSpellCast(spellKey, function()
     if state then
       state.nextReadyAt = deps.nowMs() + cdMs
     end
@@ -73,45 +86,26 @@ function M.executeAttack(entry, context, deps)
     return M.attemptSpellCast(entry, context, deps)
   end
 
-  local stampKey = entry.key or tostring(entry.itemId or entry.spell)
-  local actionId = entry.itemId > 100 and entry.itemId or entry.spell
-
   if entry.category == 3 then
-    local okTargeted = M.useRuneOnTarget(entry.itemId, context.target, deps)
-    if okTargeted then
-      if deps.stamp then deps.stamp(stampKey) end
-      deps.recordAttackAction(entry.category, actionId)
-      if context and context._attackCache then context._attackCache.rotationAttempts = 0 end
-      return true
-    end
-    return false
-  elseif entry.category == 2 then
-    local pat = deps.spellPatterns[entry.patternCategory] and deps.spellPatterns[entry.patternCategory][entry.pattern]
-    local pKey = deps.buildPatternKey(entry, context.settings.PvpSafe)
-    local cache = context._attackCache and context._attackCache.bestTileByPattern
-    local data = cache and cache[pKey]
-    if not data then
-      data = deps.getBestTileByPattern(
-        pat, entry.minHp, entry.maxHp, context.settings.PvpSafe, entry.monsters
-      )
-    end
-    if data and data.pos then
-      local Client = deps.Client
-      local tile = (Client and Client.getTile) and Client.getTile(data.pos)
-      if tile then
-        local okArea = M.useRuneOnTarget(entry.itemId, tile:getTopUseThing(), deps)
-        if okArea then
-          if deps.stamp then deps.stamp(stampKey) end
-          deps.recordAttackAction(entry.category, actionId)
-          if context and context._attackCache then context._attackCache.rotationAttempts = 0 end
-          return true
-        end
-      end
-    end
-    return false
+    return M.dispatchRune(entry.category, entry.itemId, context.target, deps)
   end
+  if entry.category ~= 2 then return false end
 
-  return true
+  local cache = context._attackCache and context._attackCache.bestTileByPattern
+  local data = cache and cache[deps.buildPatternKey(entry, context.settings.PvpSafe)]
+  if data == nil then
+    local patterns = deps.spellPatterns[entry.patternCategory]
+    local shapes = patterns and patterns[entry.pattern]
+    local pattern = shapes and shapes[context.settings.PvpSafe and 2 or 1]
+    if not pattern then return false end
+    data = deps.getBestTileByPattern(pattern, entry.minHp, entry.maxHp, context.settings.PvpSafe, entry.monsters)
+  end
+  if not data or not data.pos then return false end
+
+  local client = deps.Client
+  local tile = client and client.getTile and client.getTile(data.pos)
+  if not tile or not tile:canShoot() or not tile:isWalkable() then return false end
+  return M.dispatchRune(entry.category, entry.itemId, tile:getTopUseThing(), deps)
 end
 
 CombatExecutor = M

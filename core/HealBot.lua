@@ -2,24 +2,14 @@
 local healPanelName = "healbot"
 local heal_config = HealConfig or require("core.heal.heal_config")
 
--- Safety: auto-restore currentSettings if nil
-local function ensureCurrentSettings()
-  if not currentSettings then
-    if not HealBotConfig then HealBotConfig = {} end
-    heal_config.ensureDefaults(HealBotConfig, healPanelName)
-    if not HealBotConfig.currentHealBotProfile or HealBotConfig.currentHealBotProfile < 1 or HealBotConfig.currentHealBotProfile > 5 then
-      HealBotConfig.currentHealBotProfile = 1
-    end
-    -- Use setActiveProfile to properly assign currentSettings
-    if setActiveProfile then
-      pcall(setActiveProfile)
-    else
-      currentSettings = HealBotConfig[healPanelName][HealBotConfig.currentHealBotProfile]
-    end
-  end
-end
+local currentSettings
+local setActiveProfile
 
-local standBySpells, standByItems = false, false
+local function ensureCurrentSettings()
+  local profiles = HealBotConfig and HealBotConfig[healPanelName]
+  local selected = profiles and profiles[HealBotConfig.currentHealBotProfile]
+  if selected and selected ~= currentSettings then setActiveProfile() end
+end
 
 -- Load heal modules using simple dofile; they set globals directly
 -- Try multiple paths in order of likelihood
@@ -81,7 +71,6 @@ local function convertPotionsToEngineFormat(itemTable)
 end
 
 local function applyHealEngineToggles()
-  ensureCurrentSettings()
   if not HealEngine or not HealEngine.configure then return end
   if not currentSettings then
     warn("[HealBot] applyHealEngineToggles: currentSettings missing, aborting sync")
@@ -93,8 +82,7 @@ local function applyHealEngineToggles()
 
   HealEngine.configure({
     selfSpells = isOn and hasSpells,
-    potions = isOn and hasItems,
-    friendHeals = false
+    potions = isOn and hasItems
   })
 
   -- Sync spell list to engine
@@ -211,16 +199,16 @@ ui:setId(healPanelName)
 heal_config.ensureDefaults(HealBotConfig, healPanelName)
 
 -- Load character-specific profile if available
-local charProfile = getCharacterProfile("healProfile")
-if charProfile and charProfile >= 1 and charProfile <= 5 then
-  HealBotConfig.currentHealBotProfile = charProfile
-elseif not HealBotConfig.currentHealBotProfile or HealBotConfig.currentHealBotProfile == 0 or HealBotConfig.currentHealBotProfile > 5 then 
-  HealBotConfig.currentHealBotProfile = 1
+local function validProfile(value)
+  local number = tonumber(value)
+  return number and number % 1 == 0 and number >= 1 and number <= 5 and number or nil
 end
 
+HealBotConfig.currentHealBotProfile = validProfile(getCharacterProfile("healProfile"))
+  or validProfile(HealBotConfig.currentHealBotProfile) or 1
+
 -- finding correct table, manual unfortunately
-local currentSettings
-local setActiveProfile = function()
+setActiveProfile = function()
   local n = HealBotConfig.currentHealBotProfile
   currentSettings = HealBotConfig[healPanelName][n]
   -- Save character's profile preference
@@ -380,6 +368,7 @@ if rootWidget then
       t[index], t[index-1] = t[index-1], t[index]
       healWindow.healer.spells.spellList:moveChildToIndex(input, index - 1)
       healWindow.healer.spells.spellList:ensureChildVisible(input)
+      applyHealEngineToggles()
       saveHeal()
     end
 
@@ -392,6 +381,7 @@ if rootWidget then
       t[index], t[index+1] = t[index+1], t[index]
       healWindow.healer.spells.spellList:moveChildToIndex(input, index + 1)
       healWindow.healer.spells.spellList:ensureChildVisible(input)
+      applyHealEngineToggles()
       saveHeal()
     end
 
@@ -404,6 +394,7 @@ if rootWidget then
       t[index], t[index-1] = t[index-1], t[index]
       healWindow.healer.items.itemList:moveChildToIndex(input, index - 1)
       healWindow.healer.items.itemList:ensureChildVisible(input)
+      applyHealEngineToggles()
       saveHeal()
     end
 
@@ -416,6 +407,7 @@ if rootWidget then
       t[index], t[index+1] = t[index+1], t[index]
       healWindow.healer.items.itemList:moveChildToIndex(input, index + 1)
       healWindow.healer.items.itemList:ensureChildVisible(input)
+      applyHealEngineToggles()
       saveHeal()
     end
 
@@ -463,7 +455,6 @@ if rootWidget then
     setActiveProfile()
     activeProfileColor()
     loadSettings()
-    applyHealEngineToggles()  -- Update HealEngine with new profile's spells/potions
     saveHeal()
   end
 
@@ -477,7 +468,7 @@ if rootWidget then
     currentSettings.MessageDelay = false
     currentSettings.Interval = true
     currentSettings.Conditions = true
-    currentSettings.name = "Profile #" .. HealBotConfig.currentBotProfile
+    currentSettings.name = "Profile #" .. HealBotConfig.currentHealBotProfile
   end
 
   -- profile buttons
@@ -492,6 +483,8 @@ if rootWidget then
   healWindow.settings.profiles.ResetSettings.onClick = function()
     resetSettings()
     loadSettings()
+    syncHealMacro()
+    saveHeal()
   end
 
   -- public functions
@@ -526,8 +519,9 @@ if rootWidget then
   end
 
   HealBot.setActiveProfile = function(n)
-    if not n or not tonumber(n) or n < 1 or n > 5 then
-      return error("[HealBot] wrong profile parameter! should be 1 to 5 is " .. n)
+    n = validProfile(n)
+    if not n then
+      return error("[HealBot] profile must be an integer from 1 to 5")
     else
       HealBotConfig.currentHealBotProfile = n
       profileChange()
@@ -539,142 +533,6 @@ if rootWidget then
     healWindow:raise()
     healWindow:focus()
   end
-end
-
---[[
-  Optimized HealBot Engine
-  
-  Uses BotCore for unified stats, conditions, and analytics.
-  Pre-caches stat functions and uses O(1) condition lookups.
-]]
-
--- BOTCORE INTEGRATION
-
--- Use BotCore for stats (single source of truth)
-local function getStats()
-  if BotCore and BotCore.Stats then
-    return BotCore.Stats.getAll()
-  end
-  -- Fallback for standalone testing
-  local localPlayer = ClientService and ClientService.getLocalPlayer and ClientService.getLocalPlayer()
-  if not localPlayer then return { hp = 0, maxHp = 1, hpPercent = 0, mp = 0, maxMp = 1, mpPercent = 0, burst = 0 } end
-  local hp = localPlayer:getHealth()
-  local maxHp = localPlayer:getMaxHealth()
-  local mp = localPlayer:getMana()
-  local maxMp = localPlayer:getMaxMana()
-  return {
-    hp = hp, maxHp = maxHp, hpPercent = math.floor((hp / maxHp) * 100),
-    mp = mp, maxMp = maxMp, mpPercent = math.floor((mp / maxMp) * 100),
-    burst = burstDamageValue and burstDamageValue() or 0
-  }
-end
-
--- Legacy analytics wrapper (redirects to BotCore.Analytics)
-local analytics = heal_analytics.getAnalytics()
-
--- Flag to trigger immediate heal check
-local needsHealCheck = true
-local needsItemCheck = true
-
--- Use BotCore.Condition for checks (pure functions)
-local function checkCondition(origin, sign, value)
-  if BotCore and BotCore.Condition then
-    return BotCore.Condition.check(origin, sign, value, getStats())
-  end
-  -- Fallback
-  local stats = getStats()
-  local current = nil
-  if origin == "HP%" then current = stats.hpPercent
-  elseif origin == "HP" then current = stats.hp
-  elseif origin == "MP%" then current = stats.mpPercent
-  elseif origin == "MP" then current = stats.mp
-  elseif origin == "burst" then current = stats.burst end
-  if not current then return false end
-  if sign == "=" then return current == value end
-  if sign == ">" then return current >= value end
-  return current <= value
-end
-
--- Cached player reference (avoid repeated lookups)
-local cachedLocalPlayer = nil
-local lastPlayerCheck = 0
-local PLAYER_CHECK_INTERVAL = 1000  -- Revalidate player reference every 1s
-
--- Update stats (delegates to BotCore if available)
--- Analytics helpers (redirect to BotCore.Analytics if available)
-local function appendLog(entry)
-  if BotCore and BotCore.Analytics then
-    -- BotCore handles logging internally
-    return
-  end
-  local log = analytics.log
-  log[#log + 1] = entry
-  TrimArray(log, 50)
-end
-
-local function recordSpell(entry, hpPercent, mpPercent)
-  -- Use BotCore.Analytics if available
-  if BotCore and BotCore.Analytics then
-    BotCore.Analytics.recordHealSpell(entry.spell, entry.cost, hpPercent, mpPercent)
-    return
-  end
-  
-  -- Fallback to local analytics
-  analytics.spellCasts = analytics.spellCasts + 1
-  
-  -- Track individual spell usage
-  local spellName = entry.spell or "unknown"
-  analytics.spells[spellName] = (analytics.spells[spellName] or 0) + 1
-  
-  local wasted = false
-  if entry.cost and hpPercent and entry.value then
-    -- If we cast while already above the trigger threshold by 10%, count as waste
-    if hpPercent > (entry.value + 10) then
-      analytics.manaWaste = analytics.manaWaste + entry.cost
-      wasted = true
-    end
-  end
-  appendLog({
-    t = now,
-    kind = "spell",
-    name = entry.spell,
-    hp = hpPercent,
-    mp = mpPercent,
-    cost = entry.cost,
-    wasted = wasted
-  })
-end
-
-local function recordPotion(entry, hpPercent, mpPercent)
-  -- Use BotCore.Analytics if available
-  if BotCore and BotCore.Analytics then
-    BotCore.Analytics.recordPotion(entry.item, hpPercent, mpPercent)
-    return
-  end
-  
-  -- Fallback to local analytics
-  analytics.potionUses = analytics.potionUses + 1
-  
-  -- Track individual potion usage (use string key to prevent sparse array issues)
-  local itemKey = tostring(entry.item or 0)
-  analytics.potions[itemKey] = (analytics.potions[itemKey] or 0) + 1
-  
-  local wasted = false
-  if entry.value then
-    -- If we potion when HP is already 10% above trigger, count as waste
-    if hpPercent > (entry.value + 10) then
-      analytics.potionWaste = analytics.potionWaste + 1
-      wasted = true
-    end
-  end
-  appendLog({
-    t = now,
-    kind = "potion",
-    name = entry.item,
-    hp = hpPercent,
-    mp = mpPercent,
-    wasted = wasted
-  })
 end
 
 HealBot = HealBot or {}
@@ -695,47 +553,13 @@ HealBot.resetAnalytics = function()
   heal_analytics.resetAnalytics()
 end
 
--- Subscribe to EventBus for instant reaction to stat changes
--- Note: BotCore handles event-driven stat updates, we just need to reset flags
-
--- Fast spell macro (driven by HealBot on/off state)
--- Main healing macro loop (keeps heal engine ticking)
-local _lastApplyToggle = 0
-local syncDone = false
-local SYNC_INTERVAL_MS = 500  -- Reduced from 2000ms for faster profile updates
-
--- HealBot handler function (shared by UnifiedTick and fallback macro)
+-- UI changes and explicit reloads compile rules before the next event.
 local function healBotHandler()
-  ensureCurrentSettings()
   if not currentSettings or not currentSettings.enabled then return end
-  
   if not HealContext or not HealContext.get then return end
   if not HealEngine or not HealEngine.planSelf then return end
 
-  -- Force sync once on first run to ensure spells are loaded
-  if not syncDone then
-    applyHealEngineToggles()
-    syncDone = true
-  end
-
-  -- Periodic sync to catch profile changes
-  local nowTime = now or (g_clock and g_clock.millis and g_clock.millis()) or os.time() * 1000
-  if (nowTime - _lastApplyToggle) > SYNC_INTERVAL_MS then
-    _lastApplyToggle = nowTime
-    applyHealEngineToggles()
-  end
-
-  -- Get context snapshot (includes currentMana for spell cost checks)
-  local snap = HealContext.get()
-  
-  -- Ensure currentMana is set for proper spell eligibility
-  if not snap.currentMana then
-    if mana then snap.currentMana = mana() or 0
-    elseif player and player.getMana then snap.currentMana = player:getMana() or 0
-    else snap.currentMana = 0 end
-  end
-  
-  local action = HealEngine.planSelf(snap)
+  local action = HealEngine.planSelf(HealContext.get())
   if action then
     HealEngine.execute(action)
   end
@@ -765,6 +589,12 @@ if UnifiedTick and UnifiedTick.register then
 else
   -- Fallback to standalone macro if UnifiedTick not available
   healMacro = macro(150, healBotHandler)
+end
+
+HealBot.applyHealEngineToggles = function()
+  ensureCurrentSettings()
+  applyHealEngineToggles()
+  syncHealMacro()
 end
 
 syncHealMacro()
@@ -920,16 +750,21 @@ local function buildAllyBotCoreConfig()
     useSio = false, useGranSio = false, useTioSio = false,
     useMasRes = false, useHealthItem = false, useManaItem = false,
     customSpell = false, customSpellName = nil,
+    priorities = {},
   }
   for _, p in ipairs(allyConfig.priorities or {}) do
     if p.enabled then
       local flag = PRIORITY_FLAG_MAP[p.strong and "strong" or p.medium and "medium"
         or p.normal and "normal" or p.area and "area" or p.health and "health"
         or p.mana and "mana"]
-      if flag then bcConfig[flag] = true end
+      if flag then
+        bcConfig[flag] = true
+        bcConfig.priorities[#bcConfig.priorities + 1] = {kind = flag}
+      end
       if p.custom and p.name then
         bcConfig.customSpell = true
         bcConfig.customSpellName = p.name
+        bcConfig.priorities[#bcConfig.priorities + 1] = {kind = "customSpell", name = p.name}
       end
     end
   end
@@ -945,9 +780,6 @@ local function syncAllyBotCore()
   end
   if BotCore.FriendHealer.setEnabled then
     BotCore.FriendHealer.setEnabled(allyConfig.enabled)
-  end
-  if BotCore.FriendHealer.syncHealEngineSpells then
-    BotCore.FriendHealer.syncHealEngineSpells()
   end
   if HealEngine and HealEngine.setFriendHealingEnabled then
     HealEngine.setFriendHealingEnabled(allyConfig.enabled)
@@ -1234,63 +1066,6 @@ local function validateAlly(widget, category)
         end)
     end)
   end
-
-  -- Sync HealEngine friend spells from config
-  schedule(100, function()
-    syncAllyBotCore()
-    syncAllyBotCore()
-    if HealEngine and HealEngine.setFriendSpells then
-      local friendSpells = {}
-      local healAt = getAllySettingValue(5, 80)
-      local granSioAt = getAllySettingValue(6, 40)
-
-      for i, action in ipairs(allyConfig.priorities or {}) do
-        if action.enabled then
-          if action.strong then
-            table.insert(friendSpells, {
-              name = "exura gran sio",
-              hp = granSioAt,
-              mpCost = 140,
-              cd = 1100,
-              prio = 1
-            })
-          end
-          if action.medium then
-            local tioSioAt = getAllySettingValue(7, 65)
-            table.insert(friendSpells, {
-              name = "exura tio sio",
-              hp = tioSioAt,
-              mpCost = 120,
-              cd = 1100,
-              prio = 2
-            })
-          end
-          if action.normal then
-            table.insert(friendSpells, {
-              name = "exura sio",
-              hp = healAt,
-              mpCost = 100,
-              cd = 1100,
-              prio = 3
-            })
-          end
-          if action.custom and action.name and action.name ~= "Custom Spell" then
-            table.insert(friendSpells, {
-              name = action.name,
-              hp = healAt,
-              mpCost = 50,
-              cd = 1100,
-              prio = 3
-            })
-          end
-        end
-      end
-
-      if #friendSpells > 0 then
-        HealEngine.setFriendSpells(friendSpells)
-      end
-    end
-  end)
 
   -- Friend healing macro (delegates to BotCore.FriendHealer)
   friendHealerMacro = macro(100, function()

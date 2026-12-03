@@ -1,5 +1,5 @@
 describe("TargetBot selection from live creatures", function()
-  local env, visible, handlers, pathCalls, rankings, current
+  local env, visible, handlers, pathCalls, rankings, current, tick, status
   local function noop() end
   local function creature(id, configured)
     return {
@@ -15,20 +15,25 @@ describe("TargetBot selection from live creatures", function()
 
   before_each(function()
     pathCalls, visible, rankings, handlers, current = 0, {}, {}, {}, nil
+    status = nil
     local label = {setText = noop, setTooltip = noop}
     local row = {left = label, right = label}
-    local panel = {listPanel = {list = {}}, status = row, target = row, config = row,
+    local statusRow = {left = label, right = {
+      setText = function(_, text) status = text end,
+      getText = function() return status end,
+    }}
+    local panel = {listPanel = {list = {}}, status = statusRow, target = row, config = row,
       danger = row, configButton = label, editor = {buttons = {add = label, edit = label, remove = label}}}
     local player = {getPosition = function() return {x = 100, y = 100, z = 7} end}
-    local client = {getLocalPlayer = function() return player end}
+    local client = {isOnline = function() return true end, getLocalPlayer = function() return player end}
     local function countPath() pathCalls = pathCalls + 1 end
     env = setmetatable({
       player = player, now = 10000, BotConfigName = "test", storage = {rustTargetRanking = true},
       nExBot = {target_pathfinding = {isTargetableCreature = function() return true end},
         Shared = {getClient = function() return client end, getClientVersion = function() return 1000 end},
         SharedHelpers = {ensurePathUtils = noop, makeDebounce = function() return noop end}},
-      UI = {createWidget = function() return panel end}, Config = {setup = function() return {isOn = true} end},
-      macro = function() return {} end, schedule = noop, SafeCall = {}, SafeCreature = {
+      UI = {createWidget = function() return panel end}, Config = {setup = function() return {isOn = function() return true end} end},
+      macro = function(_, callback) tick = callback; return {} end, schedule = noop, SafeCall = {}, SafeCreature = {
         getPosition = function(c) return c:getPosition() end, getId = function(c) return c:getId() end},
       ClientService = {getAttackingCreature = function() return current end},
       EventBus = {on = function(event, callback)
@@ -62,6 +67,39 @@ describe("TargetBot selection from live creatures", function()
     assert.equals(1, count)
     assert.equals(25, best.creature.id)
     assert.equals(1, pathCalls)
+  end)
+
+  it("pauses both attack entry points during forced follow and updates the live status widget", function()
+    local target = creature(1, true)
+    local function emit(name)
+      for _, handler in ipairs(handlers[name]) do handler() end
+    end
+    local chaseHeld = false
+    env.ChaseController = {
+      requestPrecisionMode = function(token) chaseHeld = true; return token end,
+      releasePrecisionMode = function(token) assert.equals("force_follow", token); chaseHeld = false end,
+    }
+    env.ClientService.getAttackingCreature = function() error("must not enter combat while following") end
+    emit("followplayer/force_follow")
+    assert.is_true(chaseHeld)
+    assert.is_true(env.TargetBot.isForceFollowActive())
+    assert.is_false(env.TargetBot.canAttack())
+    assert.is_true(env.TargetBot.isCaveBotActionAllowed())
+    assert.is_false(env.TargetBot.requestAttack(target))
+    tick()
+    assert.equals("Following Leader", status)
+    assert.equals("Following Leader", env.TargetBot.getStatus())
+
+    env.now = env.now + 2500
+    assert.is_false(env.TargetBot.isForceFollowActive())
+    assert.is_false(chaseHeld)
+    assert.is_true(env.TargetBot.canAttack())
+    emit("followplayer/force_follow")
+    emit("followplayer/disabled")
+    assert.is_false(chaseHeld)
+    assert.is_true(env.TargetBot.canAttack())
+    env.TargetBot.setStatus("Targeting")
+    assert.equals("Targeting", status)
   end)
 
   it("ranks the current sample synchronously and respects a scenario switch veto", function()

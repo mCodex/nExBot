@@ -159,14 +159,13 @@ fn rule_errors(table: &str, rule: &Value) -> Vec<&'static str> {
             issues.push("item: enter a valid potion ID");
         }
         let origin = rule["origin"].as_str();
-        if !matches!(origin, Some("HP" | "HP%" | "MP" | "MP%")) {
-            issues.push("origin: choose HP, HP%, MP or MP%");
+        if !matches!(origin, Some("HP" | "HP%" | "MP" | "MP%" | "burst")) {
+            issues.push("origin: choose HP, HP%, MP, MP% or burst");
         }
-        if rule
-            .get("sign")
-            .is_some_and(|value| value.as_str() != Some("<"))
-        {
-            issues.push("sign: choose Below (<), the condition supported by the healing engine");
+        if rule.get("sign").is_some_and(|value| {
+            !matches!(value.as_str(), Some("<" | "<=" | ">" | ">=" | "=" | "=="))
+        }) {
+            issues.push("sign: choose Below (<), Above (>) or Equal (=)");
         }
         if let Some(value) = rule.get("value")
             && !value.as_f64().is_some_and(|value| {
@@ -192,10 +191,9 @@ mod tests {
         ], "itemTable": {}}], "currentHealBotProfile": 2});
         let mut issues = Vec::new();
         inspect(&document, "healbot", "currentHealBotProfile", &mut issues);
-        assert_eq!(issues.len(), 3);
+        assert_eq!(issues.len(), 2);
         assert!(issues[0].starts_with("currentHealBotProfile:"));
-        assert!(issues[1].starts_with("healbot[1].spellTable[2].sign:"));
-        assert!(issues[2].starts_with("healbot[1].spellTable[2].value:"));
+        assert!(issues[1].starts_with("healbot[1].spellTable[2].value:"));
     }
 
     #[test]

@@ -37,6 +37,16 @@ scheduleEvent(function()
         rules = {{hp = 50, above = false, potion = false, cost = 100, ready = true}},
       }
       assert(decide("self_heal", heal) == 1)
+      local absoluteHeal = {
+        hp = 40, health = 800, mp = 90, mana = 200, in_pz = false,
+        rules = {{condition = {origin = "HP", sign = "=", value = 800},
+          above = false, potion = false, cost = 100, ready = true}},
+      }
+      assert(decide("self_heal", absoluteHeal) == 1)
+      absoluteHeal.health = 799
+      assert(decide("self_heal", absoluteHeal) == 0)
+      assert(decide("floor_waypoint", {player_z = 6, waypoint_z = 7}) == false)
+      assert(decide("floor_waypoint", {player_z = 7, waypoint_z = 7}) == true)
       assert(decide("movement_dispatch", {
         safe_steps = 5, field_ahead = false, allow_segment = true,
       }) == 5)

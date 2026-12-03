@@ -22,7 +22,7 @@ describe("combat_executor", function()
       getSpellState = function() return { nextReadyAt = 0 } end,
       toCooldownMs = function(cd) return cd end,
       applyGlobalBackoff = function() end,
-      confirmSpellCast = function(_, _, onSuccess) onSuccess() end,
+      confirmSpellCast = function(_, onSuccess) onSuccess() end,
       isSpellCategory = function(cat) return cat == 1 or cat == 4 or cat == 5 end,
       getSpellKey = function(entry) return (entry.spell or ""):lower() end,
       spellPatterns = {},

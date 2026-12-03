@@ -29,7 +29,7 @@
 
 HealEngine = HealEngine or {}
 
-local VERSION = "2.0.0"
+local conditionChecker = BotCore and BotCore.Condition or require("core.bot_core.conditions")
 
 -- PRIVATE STATE (Encapsulated)
 
@@ -66,13 +66,6 @@ local function logWarn(msg)
   warn("[HealEngine] " .. msg)
 end
 
-local function logCritical(msg)
-  warn("[HealEngine][CRITICAL] " .. msg)
-end
-
--- Optional potion debug mode (opt-in): when enabled, HealEngine will emit
--- short diagnostics about why potions were/weren't selected or used.
-local _potionDebug = false
 -- TIME UTILITIES (DRY via Shared)
 
 local nowMs = nExBot.Shared.nowMs
@@ -172,60 +165,11 @@ local function canUseItem()
   return potionReady()
 end
 
--- POTION USAGE (Safe wrapper - now prioritizes hotkey-style usage)
-
-local function useItemSafe(itemId)
-  if not itemId or itemId <= 0 then return false end
-
-  -- Primary: prefer BotCore.Items abstraction when available
-  if BotCore and BotCore.Items and BotCore.Items.useOn then
-    local ok, res = SafeCall.call(BotCore.Items.useOn, itemId, player)
-    if ok then return true end
-  end
-
-  -- Try client hotkey-style API (works with closed containers on many OTC clients)
-  if g_game and g_game.useInventoryItemWith and player then
-    local ok, res = SafeCall.call(g_game.useInventoryItemWith, itemId, player, 0)
-    if ok then return true end
-  end
-
-  -- Fallback: direct useInventoryItem (some clients support this)
-  if g_game and g_game.useInventoryItem then
-    local ok, res = SafeCall.call(g_game.useInventoryItem, itemId)
-    if ok then return true end
-  end
-
-  -- Try to find the actual item instance in player's containers and useWith it
-  if g_game and g_game.findPlayerItem and player then
-    local ok, inst = SafeCall.call(g_game.findPlayerItem, itemId)
-    if ok and inst then
-      local ok2, res2 = SafeCall.call(g_game.useWith, inst, player)
-      if ok2 then return true end
-    end
-  end
-
-  -- Legacy fallback: global findItem + SafeCall
-  if findItem and player then
-    local item = findItem(itemId)
-    if item then
-      SafeCall.useWith(item, player)
-      return true
-    end
-  end
-
-  -- Nothing worked
-  logDebug(string.format("useItemSafe: failed to use item id=%s", tostring(itemId)))
-  return false
-end
-
 -- LIST MANAGEMENT
 
 local function sortByPrio(list)
   if not list or #list <= 1 then return end
   table.sort(list, function(a, b)
-    if a.hp and b.hp and a.hp ~= b.hp then
-      return a.hp < b.hp
-    end
     return (a.prio or 999) < (b.prio or 999)
   end)
 end
@@ -255,7 +199,8 @@ function HealEngine.setCustomSpells(spellList)
           hp = s.hp,
           mp = s.mp,
           op = s.op or s.sign or "<",
-          mana = s.mana or s.cost or 0,
+          mana = s.mana or s.cost or s.mpCost or 0,
+          condition = s.condition,
           cd = s.cd or 1100,
           prio = s.prio or i
         })
@@ -264,12 +209,6 @@ function HealEngine.setCustomSpells(spellList)
     selfSpells = normalized
     sortByPrio(selfSpells)
     logDebug(string.format("setCustomSpells: loaded %d spells", #selfSpells))
-    if #selfSpells == 0 then
-      -- Silently attempt resync if UI has spells but engine doesn't
-      if HealBot and HealBot.applyHealEngineToggles then
-        pcall(HealBot.applyHealEngineToggles)
-      end
-    end
   end
   -- Clear pending flag
   HealEngine._pendingSpells = nil
@@ -283,6 +222,8 @@ function HealEngine.setCustomPotions(potionList)
       if p then
         table.insert(normalized, {
           id = p.id,
+          name = p.name,
+          condition = p.condition,
           hp = p.hp,
           mp = p.mp,
           key = p.key or (p.id and tostring(p.id)) or ("potion_" .. i),
@@ -335,188 +276,100 @@ local function spellAction(spell)
   return {kind = "spell", name = spell.name, key = spell.key, cd = spell.cd, mana = spell.mana or 0}
 end
 
-local function planSelfWithRust(hp, mp, mana, inPz)
+local function matches(entry, stats, potion)
+  local trigger = entry.condition
+  if trigger then
+    return conditionChecker.check(trigger.origin, trigger.sign, trigger.value, stats)
+  end
+
+  local sign = potion and "<" or entry.op
+  return conditionChecker.check("HP%", sign, entry.hp, stats)
+    or ((potion or not entry.hp) and conditionChecker.check("MP%", sign, entry.mp, stats))
+end
+
+local function potionType(entry, stats)
+  if entry.condition then
+    local origin = entry.condition.origin
+    return (origin == "MP" or origin == "MP%") and "mana" or "heal"
+  end
+  return conditionChecker.check("HP%", "<", entry.hp, stats) and "heal" or "mana"
+end
+
+local function eligible(spell, entry, groupReady)
+  return groupReady and ready(entry.key, entry.cd)
+    and (not spell or (entry.name ~= "" and not (getSpellCoolDown and getSpellCoolDown(entry.key))))
+end
+
+local function planSelfWithRust(stats, inPz, spellsReady, potionsReady)
   if not nExBotRuntime or not nExBotRuntime.decide then return false end
 
-  local rows, entries = {}, {}
-  local function add(entry, potion, isReady)
-    rows[#rows + 1] = {
-      hp = entry.hp, mp = entry.mp, above = not potion and (entry.op == ">" or entry.op == ">="),
-      potion = potion, cost = potion and 0 or (entry.mana or 0), ready = isReady and true or false
-    }
-    entries[#entries + 1] = entry
-  end
-
-  if options.selfSpells then
-    local groupReady = healingGroupReady()
-    for _, spell in ipairs(selfSpells) do
-      add(spell, false, groupReady and spell.name ~= "" and ready(spell.key, spell.cd)
-        and not (getSpellCoolDown and getSpellCoolDown(spell.key)))
-    end
-  end
-  if options.potions then
-    local groupReady = canUseItem()
-    for _, pot in ipairs(selfPotions) do
-      add(pot, true, groupReady and ready(pot.key, pot.cd))
+  local rows = {}
+  local function collect(entries, spell, groupReady)
+    for _, entry in ipairs(entries) do
+      rows[#rows + 1] = {
+        hp = entry.hp, mp = entry.mp, condition = entry.condition,
+        above = spell and (entry.op == ">" or entry.op == ">="),
+        potion = not spell, cost = entry.mana or 0, ready = not not eligible(spell, entry, groupReady)
+      }
     end
   end
 
+  if spellsReady then collect(selfSpells, true, true) end
+  local spellCount = #rows
+  if potionsReady then collect(selfPotions, false, true) end
   if #rows == 0 then return true end
-  local selected = nExBotRuntime.decide("self_heal", {hp = hp, mp = mp, mana = mana, in_pz = inPz, rules = rows})
-  if selected == nil then return false end
-  if selected == 0 then return true end
 
-  local row, entry = rows[selected], entries[selected]
-  if not row then return false end
-  if row.potion then
-    return true, potionAction(entry, row.hp and hp <= row.hp and "heal" or "mana")
-  end
-  return true, spellAction(entry)
+  local selected = nExBotRuntime.decide("self_heal", {
+    hp = stats.hpPercent, mp = stats.mpPercent, mana = stats.mp, in_pz = inPz,
+    health = stats.hp, burst = stats.burst, rules = rows
+  })
+  if selected == 0 then return true end
+  if not rows[selected] then return false end
+  if selected <= spellCount then return true, spellAction(selfSpells[selected]) end
+
+  local potion = selfPotions[selected - spellCount]
+  return true, potionAction(potion, potionType(potion, stats))
 end
 
--- Select best self action based on snapshot
--- CRITICAL: This is the main healing decision function!
 function HealEngine.planSelf(snap)
   local hp = snap.hp or getHpPercent()
-  local mp = snap.mp or getMpPercent()
+  if hp <= 0 then return end
+
+  if HealEngine._pendingSpells then HealEngine.setCustomSpells(HealEngine._pendingSpells) end
+  if HealEngine._pendingPotions then HealEngine.setCustomPotions(HealEngine._pendingPotions) end
+
   local inPz = snap.inPz
   if inPz == nil then inPz = getInPz() end
-
-  logDebug(string.format("planSelf: hp=%.1f mp=%.1f spells=%d potions=%d inPz=%s", 
-    hp, mp, #selfSpells, #selfPotions, tostring(inPz)))
-
-  -- Pick up any pending spells/potions queued by HealBot
-  if HealEngine._pendingSpells and type(HealEngine._pendingSpells) == "table" and #selfSpells == 0 then
-    local ok, err = pcall(function() HealEngine.setCustomSpells(HealEngine._pendingSpells) end)
-    if ok then
-      logDebug(string.format("Picked up _pendingSpells, loaded=%d", #selfSpells))
-    else
-      logWarn(string.format("Failed to pick up _pendingSpells: %s", tostring(err)))
-    end
-  end
-  if HealEngine._pendingPotions and type(HealEngine._pendingPotions) == "table" and #selfPotions == 0 then
-    local ok, err = pcall(function() HealEngine.setCustomPotions(HealEngine._pendingPotions) end)
-    if ok then
-      logDebug(string.format("Picked up _pendingPotions, loaded=%d", #selfPotions))
-    else
-      logWarn(string.format("Failed to pick up _pendingPotions: %s", tostring(err)))
-    end
-  end
-
-  -- Skip potions in PZ to avoid waste unless HP is critical
-  local allowPotion = not inPz or hp <= 30
-  
-  -- Get current mana (absolute value, not percent) for mana cost check
-  local currentMana = snap.currentMana or getCurrentMana()
-  local decided, action = planSelfWithRust(hp, mp, currentMana, inPz)
+  local botStats = BotCore and BotCore.Stats
+  local stats = {
+    hpPercent = hp, mpPercent = snap.mp or getMpPercent(),
+    mp = snap.currentMana or getCurrentMana(),
+    hp = snap.currentHealth or (player and player.getHealth and player:getHealth())
+      or (botStats and botStats.getHp and botStats.getHp()),
+    burst = snap.burst or (botStats and botStats.getBurst and botStats.getBurst())
+      or (burstDamageValue and burstDamageValue()),
+  }
+  local spellsReady = options.selfSpells and #selfSpells > 0 and healingGroupReady()
+  local potionsReady = options.potions and #selfPotions > 0 and (not inPz or hp <= 30) and canUseItem()
+  local decided, action = planSelfWithRust(stats, inPz, spellsReady, potionsReady)
   if decided then return action end
-  
-  -- Pure predicate: decide if a spell is eligible to be cast based on current snapshot
-  -- CRITICAL FIX: Now properly checks mana cost and HP threshold independently
-  local function spellEligible(spell)
-    if not spell then return false, "no_spell" end
-    if not spell.name or spell.name == "" then return false, "invalid_spell_name" end
-    
-    local reasons = {}
-    
-    -- STEP 1: Check HP threshold (primary healing trigger)
-    -- For healing spells, we want to cast when HP is AT OR BELOW the threshold
-    local triggerMet = false
-    
-    if spell.hp then
-      local op = spell.op or "<"
-      if op == ">" or op == ">=" then
-        -- "Above" condition: cast when HP >= threshold (unusual for healing)
-        if hp >= spell.hp then
-          triggerMet = true
-        else
-          table.insert(reasons, string.format("hp_below_threshold(%.1f<%d)", hp, spell.hp))
-        end
-      else
-        -- "Below" condition (default): cast when HP <= threshold
-        if hp <= spell.hp then
-          triggerMet = true
-        else
-          table.insert(reasons, string.format("hp_above_threshold(%.1f>%d)", hp, spell.hp))
-        end
-      end
-    end
-    
-    -- STEP 2: Check MP threshold (for mana-triggered spells like mana regen)
-    -- Only applies if NO HP threshold is set (pure mana spells)
-    if spell.mp and not spell.hp then
-      local op = spell.op or "<"
-      if op == ">" or op == ">=" then
-        if mp >= spell.mp then
-          triggerMet = true
-        else
-          table.insert(reasons, string.format("mp_below_threshold(%.1f<%d)", mp, spell.mp))
-        end
-      else
-        if mp <= spell.mp then
-          triggerMet = true
-        else
-          table.insert(reasons, string.format("mp_above_threshold(%.1f>%d)", mp, spell.mp))
-        end
-      end
-    end
-    
-    -- If no trigger threshold met, spell is not eligible
-    if not triggerMet then
-      return false, #reasons > 0 and table.concat(reasons, "; ") or "no_trigger_met"
-    end
-    
-    -- STEP 3: CRITICAL - Check if we have enough mana to cast the spell!
-    -- This was MISSING in the original code and caused spells to fail silently!
-    local manaCost = spell.mana or spell.cost or spell.mpCost or 0
-    if manaCost > 0 and currentMana < manaCost then
-      return false, string.format("insufficient_mana(%d<%d_required)", currentMana, manaCost)
-    end
-    
-    -- STEP 4: Check healing group cooldown (shared with FriendHealer)
-    if not healingGroupReady() then
-      return false, "healing_group_cooldown"
-    end
-    
-    -- STEP 5: Check individual spell cooldown
-    if not ready(spell.key, spell.cd or 1100) or (getSpellCoolDown and getSpellCoolDown(spell.key)) then
-      return false, "spell_individual_cooldown"
-    end
-    
-    return true, nil
-  end
 
-  if options.selfSpells and #selfSpells > 0 then
-    local rejectReasons = {}
+  if spellsReady then
     for _, spell in ipairs(selfSpells) do
-      local ok, reason = spellEligible(spell)
-      if ok then
+      if stats.mp >= spell.mana and matches(spell, stats) and eligible(true, spell, true) then
         return spellAction(spell)
-      else
-        table.insert(rejectReasons, string.format('%s => %s', spell.name or '<noname>', tostring(reason)))
-      end
-    end
-    -- Log reasons why configured spells were not used (helpful debugging)
-    if #rejectReasons > 0 then
-      logDebug('[HealEngine] No eligible spells. Reasons: ' .. table.concat(rejectReasons, ' | '))
-    end
-  end
-
-  if options.potions and #selfPotions > 0 then
-    for _, pot in ipairs(selfPotions) do
-      if pot.hp and hp <= pot.hp and allowPotion and ready(pot.key, pot.cd) and canUseItem() then
-        return potionAction(pot, "heal")
-      end
-
-      if pot.mp and mp <= pot.mp and allowPotion and ready(pot.key, pot.cd) and canUseItem() then
-        return potionAction(pot, "mana")
       end
     end
   end
-
-  logDebug("planSelf: no action selected")
-  return nil
+  if potionsReady then
+    for _, potion in ipairs(selfPotions) do
+      if matches(potion, stats, true) and eligible(false, potion, true) then
+        return potionAction(potion, potionType(potion, stats))
+      end
+    end
+  end
 end
+
 -- Batch evaluate all spells for an ally and return the best action
 function HealEngine.evaluateAlly(ally, allyHp, spellList)
   if not ally or not allyHp then return nil end
@@ -613,7 +466,7 @@ function HealEngine.execute(action)
   elseif action.kind == "potion" then
     -- Use the potion (simplified like vBot for better OTCv8 compatibility)
     if useWith and player then
-      useWith(action.id, player)
+      if useWith(action.id, player) == false then return false end
       -- Mark cooldowns
       stamp(action.key)
       markPotionUsed()
@@ -640,13 +493,15 @@ local function comparisonFrame(snap, action)
   if #selfSpells + #selfPotions > 24 or snap.hp < 0 or snap.hp > 100
       or snap.mp < 0 or snap.mp > 100 or snap.currentMana < 0 or snap.currentMana > 4294967295 then return end
   local function add(entry, available, kind)
-    local threshold = entry.hp or entry.mp
+    local trigger = entry.condition
+    if trigger and (trigger.sign == "=" or (trigger.origin ~= "HP%" and trigger.origin ~= "MP%")) then return false end
+    local threshold = trigger and trigger.value or entry.hp or entry.mp
     if type(threshold) ~= "number" or threshold < 0 or threshold > 100 or threshold % 1 ~= 0 then return false end
     local cost = entry.mana or 0
     if type(cost) ~= "number" or cost < 0 or cost > 4294967295 or cost % 1 ~= 0 then return false end
     rows[#rows + 1] = {
-      mana_cost = cost, threshold = threshold, mana_trigger = not entry.hp,
-      above = entry.op == ">" or entry.op == ">=", ready = available and ready(entry.key, entry.cd)
+      mana_cost = cost, threshold = threshold, mana_trigger = trigger and trigger.origin == "MP%" or (not trigger and not entry.hp),
+      above = (trigger and trigger.sign or entry.op) == ">" or entry.op == ">=", ready = available and ready(entry.key, entry.cd)
         and not (kind == "spell" and getSpellCoolDown and getSpellCoolDown(entry.key)) or false,
     }
     if not selected and action and action.kind == kind and action.key == entry.key then selected = #rows end
@@ -672,14 +527,14 @@ end
 -- Event-driven fast-heal watcher: listen to player health/mana changes
 -- CRITICAL: This provides instant reaction to damage for player safety!
 do
-  local function handleSnapshot(hp)
+  local function handleSnapshot(hp, health, currentMana, mpPercent)
     local measure = RustBridge and RustBridge.measureHeal and RustBridge.measureHeal()
     local started = measure and g_clock.realMillis()
     hp = hp or getHpPercent()
     if hp <= 0 then return end
     local snap = {
-      hp = hp, mp = manapercent and manapercent() or getMpPercent(),
-      currentMana = mana and mana() or getCurrentMana(), inPz = getInPz(),
+      hp = hp, mp = mpPercent or (manapercent and manapercent()) or getMpPercent(),
+      currentHealth = health, currentMana = currentMana or (mana and mana()) or getCurrentMana(), inPz = getInPz(),
     }
     local action = HealEngine.planSelf(snap)
     local sample = RustBridge and RustBridge.sampleHeal and RustBridge.sampleHeal()
@@ -693,7 +548,7 @@ do
   if EventBus and onHealthChange then
     EventBus.on("player:health", function(health, maxHealth, oldHealth)
       if maxHealth > 0 and oldHealth and health < oldHealth then
-        handleSnapshot(health * 100 / maxHealth)
+        handleSnapshot(health * 100 / maxHealth, health)
       end
     end)
   elseif onPlayerHealthChange then
@@ -701,8 +556,8 @@ do
   end
 
   if EventBus then
-    EventBus.on("player:mana", function(mp, _, oldMp)
-      if oldMp and mp < oldMp then handleSnapshot() end
+    EventBus.on("player:mana", function(mp, maxMp, oldMp)
+      if oldMp and mp < oldMp then handleSnapshot(nil, nil, mp, maxMp and maxMp > 0 and mp * 100 / maxMp) end
     end)
   elseif onPlayerManaChange then
     onPlayerManaChange(function() handleSnapshot() end)

@@ -19,7 +19,7 @@ describe("spell_resolver", function()
       local result = spell_resolver.convertSpellsToEngineFormat(spells)
       assert.equals(1, #result)
       assert.equals("exura vita", result[1].name)
-      assert.equals(50, result[1].hp)
+      assert.equals(50, result[1].condition.value)
       assert.equals(60, result[1].mana)
     end)
 
@@ -29,7 +29,7 @@ describe("spell_resolver", function()
       }
       local result = spell_resolver.convertSpellsToEngineFormat(spells)
       assert.equals(1, #result)
-      assert.equals(40, result[1].mp)
+      assert.equals(40, result[1].condition.value)
     end)
 
     it("skips disabled spells", function()
@@ -56,12 +56,12 @@ describe("spell_resolver", function()
       assert.equals(0, #result)
     end)
 
-    it("skips HP spells with above sign", function()
+    it("keeps the inclusive Above operator and absolute HP origin", function()
       local spells = {
         { enabled = true, spell = "exura vita", origin = "HP", value = 50, sign = ">" }
       }
       local result = spell_resolver.convertSpellsToEngineFormat(spells)
-      assert.equals(0, #result)
+      assert.same({origin = "HP", sign = ">", value = 50}, result[1].condition)
     end)
 
     it("assigns priority based on order", function()
@@ -90,7 +90,7 @@ describe("spell_resolver", function()
       local result = spell_resolver.convertPotionsToEngineFormat(potions)
       assert.equals(1, #result)
       assert.equals(3160, result[1].id)
-      assert.equals(40, result[1].hp)
+      assert.equals(40, result[1].condition.value)
     end)
 
     it("skips disabled potions", function()

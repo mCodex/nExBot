@@ -221,6 +221,12 @@ pub fn decode(frame: &str) -> Result<ClientFrame, SessionError> {
     serde_json::from_str(frame).map_err(|_| SessionError::InvalidFrame)
 }
 
+struct Probe {
+    id: u32,
+    expires_at: u64,
+    cancelled: bool,
+}
+
 pub struct Session {
     credentials: Option<([u8; 64], [u8; 64])>,
     authenticated: bool,
@@ -231,7 +237,7 @@ pub struct Session {
     container_metrics: Option<ContainerMetrics>,
     loot_total: LootTotals,
     loot_by_monster: std::collections::BTreeMap<String, LootTotals>,
-    pending: Option<(u32, u64)>,
+    pending: Option<Probe>,
     probe_result: Option<Option<u8>>,
     heal_times: [Vec<u32>; 2],
     preview: Option<Preview>,
@@ -307,7 +313,11 @@ impl Session {
                     return Ok(preview.response(sequence, now_ms));
                 }
 
-                self.pending = Some((sequence, now_ms.saturating_add(2_000)));
+                self.pending = Some(Probe {
+                    id: sequence,
+                    expires_at: now_ms.saturating_add(2_000),
+                    cancelled: false,
+                });
                 Ok(Some(ServerFrame::Probe {
                     id: sequence,
                     origin: position,
@@ -320,8 +330,10 @@ impl Session {
                 if position.z > 15 {
                     return Err(SessionError::InvalidFrame);
                 }
-                if previous != position {
-                    self.pending = None;
+                if previous != position
+                    && let Some(probe) = self.pending.as_mut()
+                {
+                    probe.cancelled = true;
                 }
                 if previous.z != position.z {
                     self.last_creature_move = None;
@@ -537,14 +549,16 @@ impl Session {
                 path_result,
             } => {
                 self.advance(sequence)?;
-                let (pending_id, expires_at) = self.pending.take().ok_or(SessionError::Stale)?;
-                if pending_id != id || now_ms >= expires_at {
+                let probe = self.pending.take().ok_or(SessionError::Stale)?;
+                if probe.id != id || now_ms >= probe.expires_at {
                     return Err(SessionError::Stale);
                 }
                 if path_result.is_some_and(|code| code > 4) {
                     return Err(SessionError::InvalidFrame);
                 }
-                self.probe_result = Some(path_result);
+                if !probe.cancelled {
+                    self.probe_result = Some(path_result);
+                }
                 Ok(None)
             }
         }
@@ -619,7 +633,7 @@ fn decide_with<'de>(
         "self_heal" | "ally_heal" | "ally_target" | "attack" => {
             combat_runtime::decide(operation, input)
         }
-        "movement_dispatch" | "movement_goal" | "movement_vote" => {
+        "floor_waypoint" | "movement_dispatch" | "movement_goal" | "movement_vote" => {
             movement_runtime::decide(operation, input)
         }
         _ => inventory_runtime::decide(operation, input),
