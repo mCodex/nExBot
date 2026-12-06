@@ -883,11 +883,7 @@ end
 -- Only recalculates when cache is dirty (events occurred)
 
 -- Process a single candidate creature for targeting
-local function processCandidate(creature, pos, isCurrentTarget, searchTrees)
-  if not creature or creature:isDead() or not targetPathfinding.isTargetableCreature(creature) then return nil, nil end
-  local cpos = creature:getPosition()
-  if not cpos then return nil, nil end
-  local dist = math.max(math.abs(cpos.x - pos.x), math.abs(cpos.y - pos.y))
+local function processCandidate(creature, dist, isCurrentTarget, searchTrees)
   if not TargetReachability or not TargetReachability.evaluate then return nil, nil end
   if TargetReachability.isQuarantined and TargetReachability.isQuarantined(creature) then return nil, nil end
 
@@ -900,7 +896,7 @@ local function processCandidate(creature, pos, isCurrentTarget, searchTrees)
     mode = mode,
     config = config,
     searchTrees = searchTrees,
-    minDistance = mode == "ranged" and 1 or 1,
+    minDistance = 1,
     maxDistance = mode == "ranged" and ((config and config.distance) or 7) or 1,
   })
   if not evaluated.attackable then
@@ -949,12 +945,10 @@ recalculateBestTarget = function()
   local validatedTargets = (useRustRanking or nativeRank) and {}
   local completeRanking = true
   local totalDanger = 0
-  local targetCount = 0
   local reachableCount = 0  -- Track only reachable creatures
   local unreachableCount = 0  -- Track blocked path creatures
   
   -- v2.2: Track current target for stickiness - DO NOT lose it during recalculation
-  local Client = getClient()
   local currentAttackTarget = ClientService.getAttackingCreature()
   local currentTargetId = currentAttackTarget and currentAttackTarget:getId() or nil
   local currentTargetStillValid = false  -- Will be set to true if current target is found
@@ -977,7 +971,6 @@ recalculateBestTarget = function()
   -- v2.2: First pass - find current target to ensure it's not skipped
   -- This prevents the "leaving monsters behind" issue
   local currentTargetParams = nil
-  local currentTargetPath = nil
   local searchTrees = {}
   
   for i = 1, #creatures do
@@ -993,7 +986,7 @@ recalculateBestTarget = function()
         
         -- Calculate path and params (pass isCurrentTarget for enhanced path finding)
         local dist = math.max(math.abs(cpos.x - pos.x), math.abs(cpos.y - pos.y))
-        local params, path, configured = processCandidate(creature, pos, isCurrentTarget, searchTrees)
+        local params, path, configured = processCandidate(creature, dist, isCurrentTarget, searchTrees)
         
         -- Current and new targets share the same authoritative validation.
         if path and params and params.config then
@@ -1015,14 +1008,12 @@ recalculateBestTarget = function()
           }
           monsterCache.monsterCount = monsterCache.monsterCount + 1
           reachableCount = reachableCount + 1
-          targetCount = targetCount + 1
           totalDanger = totalDanger + (params.danger or 0)
           
           -- v2.2: Track if current target is still valid
           if isCurrentTarget then
             currentTargetStillValid = true
             currentTargetParams = params
-            currentTargetPath = path
           end
           
           if params.priority > bestPriority then
@@ -1158,7 +1149,6 @@ TargetBot.ActiveMovementConfig = TargetBot.ActiveMovementConfig or {
 -- PERFORMANCE: 250ms macro interval balances responsiveness and CPU usage
 local lastRecalcTime = 0
 local RECALC_COOLDOWN_MS = 150  -- PERFORMANCE: Increased from 100ms
-local lastPathCacheCleanup = 0
 targetbotMacro = macro(250, function()
   local _msStart = os.clock()
   
@@ -1305,7 +1295,6 @@ targetbotMacro = macro(250, function()
   -- Get best target (uses cache when possible)
     local bestTarget, targetCount, totalDanger
 
-    local Client_g = getClient()
     local currentAttack_g = ClientService.getAttackingCreature()
     if not monsterCache.dirty and currentAttack_g and not currentAttack_g:isDead() and (now - lastEngagementAt) < 1500 then
       bestTarget = monsterCache.bestTarget
@@ -1322,15 +1311,15 @@ targetbotMacro = macro(250, function()
     end
 
   -- MonsterAI scenario integration: prefer scenario optimal target when allowed
-  local Client = getClient()
   local currentAttack = ClientService.getAttackingCreature()
   if MonsterAI and MonsterAI.Scenario and MonsterAI.Scenario.getOptimalTarget then
     local optimal = MonsterAI.Scenario.getOptimalTarget()
-    if optimal and optimal.creature and not optimal.creature:isDead() then
+    if optimal and optimal.creature and targetPathfinding.isTargetableCreature(optimal.creature) then
       local okPos, cpos = pcall(function() return optimal.creature:getPosition() end)
       if okPos and cpos and cpos.z == pos.z then
         local isCurrent = currentAttack and currentAttack:getId() == optimal.id
-        local params, path = processCandidate(optimal.creature, pos, isCurrent)
+        local dist = math.max(math.abs(cpos.x - pos.x), math.abs(cpos.y - pos.y))
+        local params = processCandidate(optimal.creature, dist, isCurrent)
         if params and params.config then
           local okSwitch = true
           if MonsterAI.Scenario.shouldAllowTargetSwitch and currentAttack and not isCurrent then
@@ -1345,14 +1334,6 @@ targetbotMacro = macro(250, function()
     end
   end
   
-  -- IMPROVED: Get live monster count from EventTargeting (most accurate)
-  local liveMonsterCount = 0
-  if EventTargeting and EventTargeting.getLiveMonsterCount then
-    liveMonsterCount = EventTargeting.getLiveMonsterCount()
-  else
-    liveMonsterCount = monsterCache.monsterCount or 0
-  end
-
   if not bestTarget then
     setWidgetTextSafe(ui.target.right, "-")
     setWidgetTextSafe(ui.danger.right, "0")
@@ -1405,6 +1386,8 @@ targetbotMacro = macro(250, function()
   dangerValue = totalDanger
   setWidgetTextSafe(ui.danger.right, tostring(totalDanger))
   
+  local liveMonsterCount = EventTargeting and EventTargeting.getLiveMonsterCount
+    and EventTargeting.getLiveMonsterCount() or (monsterCache.monsterCount or 0)
   -- Attack best target
   if bestTarget.creature and bestTarget.config then
 
@@ -1415,7 +1398,6 @@ targetbotMacro = macro(250, function()
     -- KILL BEFORE WALK: Block CaveBot while we have monsters to kill
     -- DynamicLure and SmartPull can bypass by calling allowCaveBot() in creature_attack.lua
     -- Do NOT set cavebotAllowance here - this keeps CaveBot paused until all monsters are dead
-    -- IMPROVED: Use live count for accurate status
     local displayCount = liveMonsterCount > 0 and liveMonsterCount or targetCount
     setStatusRight("Killing (" .. tostring(displayCount) .. ")")
 
@@ -1438,7 +1420,6 @@ targetbotMacro = macro(250, function()
     if okId and id then
       -- Use AttackStateMachine for all attack management
       local smState = AttackStateMachine.getState()
-      local smTargetId = AttackStateMachine.getTargetId()
       local allowSync = true
 
       if EventTargeting and EventTargeting.isInCombat and EventTargeting.isInCombat() then

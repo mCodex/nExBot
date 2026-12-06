@@ -16,6 +16,7 @@ local loadTimes = {}
 -- Initialize global nExBot namespace if not exists
 nExBot = nExBot or {}
 nExBot.loadTimes = loadTimes
+nExBot.acl = nil
 
 -- ============================================================================
 -- CENTRALIZED PATH RESOLUTION (single source of truth)
@@ -278,10 +279,8 @@ do
   local detected = false
 
   -- Try ACL module first (may have been loaded in Phase 1)
-  local aclStatus, acl = pcall(function()
-    return dofile("/core/acl/init.lua")
-  end)
-  if aclStatus and acl and acl.getClientType then
+  local acl = nExBot.acl
+  if acl and acl.getClientType then
     local ctype = acl.getClientType()
     if ctype and ctype ~= 0 then
       nExBot.clientType = ctype
@@ -342,10 +341,8 @@ end
 -- Re-check detection after startup when globals are more likely to exist
 local function autoDetectClient(attempt, maxAttempts)
   schedule(1500, function()
-    local ok, acl = pcall(function()
-      return dofile("/core/acl/init.lua")
-    end)
-    if ok and acl and acl.refreshDetection then
+    local acl = nExBot.acl
+    if acl and acl.refreshDetection then
       local prevType = nExBot.clientType
       local prevName = nExBot.clientName
       local newType = acl.refreshDetection()

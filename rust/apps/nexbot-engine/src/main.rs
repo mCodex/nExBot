@@ -4,13 +4,14 @@ use std::{
     net::{Ipv4Addr, TcpListener, TcpStream},
     path::Path,
     process::ExitCode,
+    sync::mpsc::{self, SyncSender},
     thread,
     time::{Duration, Instant},
 };
 
 use nexbot_engine::{MAX_FRAME, Position, ServerFrame, Session, decode, route::Decision};
 use tungstenite::{
-    Message, accept_hdr_with_config,
+    Message, WebSocket, accept_hdr_with_config,
     handshake::server::{ErrorResponse, Request, Response},
     protocol::WebSocketConfig,
 };
@@ -69,18 +70,80 @@ fn serve(profile: &Path) -> io::Result<()> {
         .write(true)
         .open(profile.join("rust-service.lock"))?;
     lock.try_lock().map_err(io::Error::from)?;
-    let session = profile.join("rust-service-session");
-    match fs::remove_file(&session) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+    if let Err(error) = fs::write(
+        profile.join("rust-worker-version"),
+        concat!(env!("CARGO_PKG_VERSION"), "\n"),
+    ) {
+        eprintln!("nExBot: could not publish worker version: {error}");
+    }
+    let path = profile.join("rust-service-session");
+    let staging = profile.join(".rust-service-session.tmp");
+    remove_stale(&path)?;
+    remove_stale(&staging)?;
+
+    const MAX_SESSIONS: usize = 8;
+    let (available, slots) = mpsc::sync_channel(MAX_SESSIONS);
+    for _ in 0..MAX_SESSIONS {
+        available.send(()).map_err(io::Error::other)?;
     }
     loop {
-        if let Err(error) = diagnose(&session, None) {
+        slots.recv().map_err(io::Error::other)?;
+        let slot = SessionSlot(available.clone());
+        if let Err(error) = admit(&path, &staging, slot) {
             eprintln!("nExBot: {error}");
-            thread::sleep(Duration::from_secs(1));
+            thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+struct SessionSlot(SyncSender<()>);
+
+impl Drop for SessionSlot {
+    fn drop(&mut self) {
+        // An owned slot guarantees room in the channel.
+        let _ = self.0.try_send(());
+    }
+}
+
+fn remove_stale(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+fn admit(path: &Path, staging: &Path, slot: SessionSlot) -> io::Result<()> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let address = listener.local_addr()?;
+    let token = credential()?;
+    let proof = credential()?;
+    remove_stale(path)?;
+    remove_stale(staging)?;
+    let staged = publish(staging, address.port(), &token, &proof)?;
+    fs::rename(staging, path)?;
+    drop(staged);
+    let announcement = Rendezvous(path);
+
+    let (stream, _) = listener.accept()?;
+    drop(listener);
+    let mut socket = upgrade(stream, address)?;
+    let mut session = Session::new(token, proof);
+    let Some(ready) = authenticate(&mut socket, &mut session)? else {
+        return Ok(());
+    };
+
+    drop(announcement);
+    thread::Builder::new()
+        .name("nexbot-session".into())
+        .spawn(move || {
+            let _slot = slot;
+            if let Err(error) = run_session(&mut socket, &mut session, ready) {
+                eprintln!("nExBot: {error}");
+            }
+            drop(socket);
+            drop(session);
+        })?;
+    Ok(())
 }
 
 fn parse_number<T: std::str::FromStr>(value: &std::ffi::OsStr) -> Option<T> {
@@ -192,10 +255,22 @@ fn diagnose(path: &Path, goal: Option<Position>) -> io::Result<()> {
     let address = listener.local_addr()?;
     let token = credential()?;
     let proof = credential()?;
-    let mut rendezvous = Some(publish(path, address.port(), &token, &proof)?);
+    let announcement = publish(path, address.port(), &token, &proof)?;
     println!("waiting on {address}");
 
-    let stream = connection(&listener)?;
+    let mut socket = upgrade(connection(&listener)?, address)?;
+    let mut session = Session::new(token, proof);
+    if let Some(goal) = goal {
+        session = session.with_preview(goal);
+    }
+    if let Some(ready) = authenticate(&mut socket, &mut session)? {
+        drop(announcement);
+        run_session(&mut socket, &mut session, ready)?;
+    }
+    Ok(())
+}
+
+fn upgrade(stream: TcpStream, address: std::net::SocketAddr) -> io::Result<WebSocket<TimedSocket>> {
     stream.set_nonblocking(false)?;
     stream.set_nodelay(true)?;
     let stream = TimedSocket {
@@ -235,19 +310,52 @@ fn diagnose(path: &Path, goal: Option<Position>) -> io::Result<()> {
         }
     };
 
-    let mut socket = accept_hdr_with_config(stream, handshake, Some(config))
-        .map_err(|_| io::Error::other("WebSocket handshake failed"))?;
-    let mut session = Session::new(token, proof);
-    if let Some(goal) = goal {
-        session = session.with_preview(goal);
+    accept_hdr_with_config(stream, handshake, Some(config))
+        .map_err(|_| io::Error::other("WebSocket handshake failed"))
+}
+
+fn authenticate(
+    socket: &mut WebSocket<TimedSocket>,
+    session: &mut Session,
+) -> io::Result<Option<ServerFrame>> {
+    loop {
+        match read_message(socket)? {
+            Message::Text(text) => {
+                return decode(&text)
+                    .and_then(|frame| session.handle(frame, 0))
+                    .map_err(|error| io::Error::other(format!("rejected IPC frame ({error:?})")));
+            }
+            Message::Ping(_) | Message::Pong(_) => socket.flush().map_err(io::Error::other)?,
+            Message::Close(_) => return Ok(None),
+            _ => return Err(io::Error::other("unsupported IPC frame")),
+        }
     }
+}
+
+fn read_message(socket: &mut WebSocket<TimedSocket>) -> io::Result<Message> {
+    socket
+        .read()
+        .map_err(|_| io::Error::other("IPC frame or connection failed"))
+}
+
+fn send_frame(socket: &mut WebSocket<TimedSocket>, reply: &ServerFrame) -> io::Result<()> {
+    let text = serde_json::to_string(reply).map_err(io::Error::other)?;
+    socket.send(Message::text(text)).map_err(io::Error::other)
+}
+
+fn run_session(
+    socket: &mut WebSocket<TimedSocket>,
+    session: &mut Session,
+    ready: ServerFrame,
+) -> io::Result<()> {
+    socket.get_mut().deadline = Instant::now() + Duration::from_secs(20);
+    send_frame(socket, &ready)?;
+    println!("authenticated Lua bridge");
     let started = Instant::now();
     let mut probe_reported = false;
 
     loop {
-        let frame = socket
-            .read()
-            .map_err(|_| io::Error::other("IPC frame or connection failed"))?;
+        let frame = read_message(socket)?;
         let now_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
         match frame {
             Message::Text(text) => {
@@ -257,12 +365,7 @@ fn diagnose(path: &Path, goal: Option<Position>) -> io::Result<()> {
 
                 socket.get_mut().deadline = Instant::now() + Duration::from_secs(20);
                 if let Some(reply) = reply {
-                    if matches!(reply, ServerFrame::Ready { .. }) {
-                        drop(rendezvous.take());
-                        println!("authenticated Lua bridge");
-                    }
-                    let text = serde_json::to_string(&reply).map_err(io::Error::other)?;
-                    socket.send(Message::text(text)).map_err(io::Error::other)?;
+                    send_frame(socket, &reply)?;
                 }
                 if !probe_reported && let Some(result) = session.probe_result() {
                     match result {
@@ -301,9 +404,7 @@ fn diagnose(path: &Path, goal: Option<Position>) -> io::Result<()> {
                 }
             }
             Message::Ping(_) | Message::Pong(_) => {
-                if rendezvous.is_none() {
-                    socket.get_mut().deadline = Instant::now() + Duration::from_secs(20);
-                }
+                socket.get_mut().deadline = Instant::now() + Duration::from_secs(20);
                 socket.flush().map_err(io::Error::other)?;
             }
             Message::Close(_) => return Ok(()),

@@ -1038,7 +1038,7 @@ function EventTargeting.TargetAcquisition.processPending()
       local stillReachable = true
       
       -- PERFORMANCE: Only validate paths every 300ms, not every tick
-      if shouldValidatePaths and playerPos then
+      if pending.priority > bestPriority and shouldValidatePaths and playerPos then
         local creaturePos = pending.creature:getPosition()
         if creaturePos and chebyshev(playerPos, creaturePos) > 1 then
           local _, _, reachable = EventTargeting.PathValidator.validate(playerPos, creaturePos)
@@ -1250,9 +1250,6 @@ if EventBus then
   -- Z-CHANGE: Refresh live counts and scan on new floor
   EventBus.on("player:z_change_settled", function()
     if TargetBot and TargetBot.isOn and not TargetBot.isOn() then return end
-      if EventTargeting.refreshLiveCount then
-      EventTargeting.refreshLiveCount()
-    end
     if EventTargeting.scanVisibleMonsters then
       EventTargeting.scanVisibleMonsters()
     end

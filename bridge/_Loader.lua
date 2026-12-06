@@ -1,4 +1,10 @@
 local VERSION = "5.0.0-alpha.1"
+local function setWorkerStatus(status)
+  if nExBot and nExBot.setRustWorkerStatus then
+    nExBot.setRustWorkerStatus(status)
+  end
+end
+
 local function status(message)
   print("[nExBot] Rust bridge v" .. VERSION .. " - " .. message)
 end
@@ -13,9 +19,11 @@ local token, proof
 local socket, connect
 local generation = 0
 local watched, observationPending, lastObservation, latest
+local reportCreatureMoves
 local watchingEnabled, routeProbed = false, false
 local refillEnabled, pendingRefill
 local lootAnalyticsEnabled
+local autonomyAdvice, advicePending, lastAdviceAt = false, {}, {}
 local containerMetricsEnabled
 local lastHealSample
 local lastHealSpell
@@ -35,6 +43,8 @@ local function close(message)
   targetShadowEnabled, pendingTarget, lastTargetSample, rankedTarget = false, nil, nil, nil
   refillEnabled, pendingRefill = false, nil
   connected, containerMetricsEnabled, lootAnalyticsEnabled = false, false, false
+  autonomyAdvice, advicePending, lastAdviceAt = false, {}, {}
+  setWorkerStatus("offline")
   local previous = socket
   socket = nil
   _websockets[previous.id] = nil
@@ -47,6 +57,45 @@ local function emit(frame)
   sequence = sequence + 1
   frame.sequence = sequence
   socket.send(frame)
+end
+
+-- Both sandboxed modules can reach the game_bot module table.
+local botModule = modules and modules.game_bot
+if botModule then
+  function botModule.autonomyRustAvailable(operation)
+    if not connected or not autonomyAdvice or (storage and storage.rustAutonomyAssist == false) then return false end
+    if operation == nil then return true end
+    if operation ~= "regroup" and operation ~= "skills" and operation ~= "heal" then return false end
+    return g_clock.realMillis() >= (lastAdviceAt[operation] or -1000) + 350
+  end
+
+  function botModule.requestAutonomyRustAdvice(operation, observation, callback)
+    if not operation or not botModule.autonomyRustAvailable(operation)
+      or type(callback) ~= "function" or type(observation) ~= "table" then return false end
+    local at = g_clock.realMillis()
+    local input = observation.candidates
+    if type(input) ~= "table" or #input < 2 or #input > 24 then return false end
+    local ids, candidates = {}, {}
+    for index = 1, #input do
+      local candidate = input[index]
+      if type(candidate) ~= "table" then return false end
+      local id, score = candidate.id, candidate.score
+      if type(id) ~= "number" or id < 1 or id > 65535 or id % 1 ~= 0 or ids[id]
+        or type(score) ~= "number" or math.abs(score) > 2147483647 or score % 1 ~= 0 then return false end
+      ids[id] = true
+      candidates[index] = {id, score}
+    end
+    local request = {sequence = sequence + 1, expiresAt = at + 350, ids = ids, callback = callback}
+    advicePending[operation] = request
+    lastAdviceAt[operation] = at
+    local sent = pcall(emit, {type = "autonomy_advice", candidates = candidates})
+    if not sent then advicePending[operation] = nil; return false end
+    local current = generation
+    schedule(350, function()
+      if current == generation and advicePending[operation] == request then advicePending[operation] = nil end
+    end)
+    return sent
+  end
 end
 
 function RustBridge.observeReopen(metrics)
@@ -254,7 +303,10 @@ local callbacks = {
       proof = nil
       local position = localPosition()
       if not isPosition(position) then return close("character unavailable") end
+      autonomyAdvice = message.autonomy_advice == true
       healTiming = message.heal_timing == true
+      -- Protocol v1 engines predating this capability expect movement by default.
+      reportCreatureMoves = message.creature_moves ~= false
       targetShadowEnabled = message.target_shadow == true
       containerMetricsEnabled = message.container_metrics == true
       lootAnalyticsEnabled = message.loot_analytics == true
@@ -263,7 +315,28 @@ local callbacks = {
       connected = true
       caveShadow, caveGoal = message.cave_shadow == true, nil
       emit({ type = "snapshot", position = position })
+      local version = message.worker_version
+      if type(version) == "string" and #version <= 64 and version:match("^[0-9][0-9A-Za-z%.+%-]*$") then
+        setWorkerStatus("v" .. version)
+      else
+        setWorkerStatus("version unknown")
+      end
       status("connected and authenticated (diagnostic mode)")
+      return
+    end
+
+    if message.type == "autonomy_suggestion" and autonomyAdvice then
+      for operation, request in pairs(advicePending) do
+        if message.observation == request.sequence then
+          advicePending[operation] = nil
+          if type(message.selected) == "number" and request.ids[message.selected]
+            and g_clock.realMillis() < request.expiresAt and botModule.autonomyRustAvailable() then
+            local delivered, err = pcall(request.callback, message.selected)
+            if not delivered then status("Autonomy callback failed: " .. tostring(err)) end
+          end
+          break
+        end
+      end
       return
     end
 
@@ -385,6 +458,7 @@ if onCreaturePositionChange then
     if connected and watched and (samePosition(previous, watched) or samePosition(position, watched)) then
       observeTile()
     end
+    if not reportCreatureMoves and not pendingTarget and not rankedTarget then return end
     if not connected or not creature or creature == g_game.getLocalPlayer() or not isPosition(position) then return end
     local id = creature:getId()
     if not isCoordinate(id, 4294967295) or id == 0 then return end
@@ -394,6 +468,7 @@ if onCreaturePositionChange then
     if rankedTarget and rankedTarget.candidates[id] and not samePosition(rankedTarget.candidates[id].position, position) then
       rankedTarget.changed = true
     end
+    if not reportCreatureMoves then return end
     if not latest then
       local current = generation
       schedule(50, function()

@@ -689,3 +689,37 @@ fn supply_refill_skips_complete_stock_and_caps_the_next_purchase() {
         }))
     );
 }
+
+#[test]
+fn autonomy_advice_requires_a_snapshot_and_correlates_the_selection() {
+    let mut state = session();
+    assert!(matches!(
+        state.handle(hello('a'), 0),
+        Ok(Some(ServerFrame::Ready {
+            autonomy_advice: true,
+            ..
+        }))
+    ));
+    let input = |sequence| ClientFrame::AutonomyAdvice {
+        sequence,
+        candidates: vec![(9, 40), (7, 10), (1, 10)],
+    };
+    assert_eq!(state.handle(input(1), 1), Err(SessionError::Sequence));
+    state
+        .handle(
+            ClientFrame::Snapshot {
+                sequence: 2,
+                position: position(10, 7),
+            },
+            2,
+        )
+        .unwrap();
+    assert_eq!(
+        state.handle(input(3), 3),
+        Ok(Some(ServerFrame::AutonomySuggestion {
+            observation: 3,
+            selected: 7,
+        }))
+    );
+    assert_eq!(state.handle(input(3), 4), Err(SessionError::Sequence));
+}

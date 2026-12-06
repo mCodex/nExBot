@@ -4,7 +4,6 @@ local SafeCall = SafeCall or require("core.safe_call")
 
 -- CLIENTSERVICE HELPERS (shared aliases)
 local getClient = nExBot.Shared.getClient
-local getClientVersion = nExBot.Shared.getClientVersion
 
 TargetBot.Looting = {}
 TargetBot.Looting.list = {} -- list of containers to loot
@@ -350,7 +349,6 @@ end
 
 -- BFS Queue for container opening
 local containerOpenQueue = {}
-local containerOpenIndex = 1
 local openedThisCycle = {} -- Track containers opened this cycle by itemId
 local lastQueueProcess = 0
 local QUEUE_COOLDOWN = 200 -- ms between queue processes
@@ -471,7 +469,6 @@ end
 -- Reset queue state (call at start of new loot cycle)
 local function resetContainerQueue()
   containerOpenQueue = {}
-  containerOpenIndex = 1
   openedThisCycle = {}
 end
 
@@ -745,9 +742,6 @@ onTextMessage(function(mode, text)
   end
 end)
 
--- Pre-cache for lootItem optimization
-local stackableItemCache = {}
-
 TargetBot.Looting.lootItem = function(lootContainers, item)
   local itemId = item:getId()
   local isStackable = item:isStackable()
@@ -792,18 +786,6 @@ onContainerOpen(function(container, previousContainer)
   end
 end)
 
--- Cache for faster distance calculation during sort
-local playerPosCache = nil
-local playerPosCacheTime = 0
-
-local function getCachedPlayerPos()
-  if now - playerPosCacheTime > 100 then
-    playerPosCache = player:getPosition()
-    playerPosCacheTime = now
-  end
-  return playerPosCache
-end
-
 onCreatureDisappear(function(creature)
   if zChanging() then return end
   if SafeCall.isInPz() then return end
@@ -811,20 +793,20 @@ onCreatureDisappear(function(creature)
   if not TargetBot or not TargetBot.isOn or type(TargetBot.isOn) ~= 'function' or not TargetBot.isOn() then return end
   if not creature or type(creature.isMonster) ~= 'function' or not creature:isMonster() then return end
   
-  local config = TargetBot.Creature.calculateParams(creature, {})
-  if not config.config or config.config.dontLoot then
-    return
-  end
-  
-  local playerPos = getCachedPlayerPos()
+  local playerPos = player and player:getPosition()
   local mpos = creature:getPosition()
-  local name = creature:getName()
-  
-  -- Early distance check with inlined calculation
-  if playerPos.z ~= mpos.z then return end
+  if not playerPos or not mpos or playerPos.z ~= mpos.z then return end
   local dx = math.abs(playerPos.x - mpos.x)
   local dy = math.abs(playerPos.y - mpos.y)
   if math.max(dx, dy) > 6 then return end
+
+  local configs = TargetBot.Creature.getConfigs(creature)
+  local config = configs[1]
+  if #configs > 1 then
+    config = TargetBot.Creature.calculateParams(creature, {}, configs).config
+  end
+  if not config or config.dontLoot then return end
+  local name = creature:getName()
   
   schedule(20, function()
     local eatFood = TargetBot.EatFood and TargetBot.EatFood.isEnabled and TargetBot.EatFood.isEnabled()
@@ -839,7 +821,8 @@ onCreatureDisappear(function(creature)
     local container = tile:getTopUseThing()
     if not container or not container:isContainer() then return end
     
-    local currentPos = player:getPosition()
+    local currentPos = player and player:getPosition()
+    if not currentPos or currentPos.z ~= mpos.z then return end
     if not findPath(currentPos, mpos, 6, {ignoreNonPathable=true, ignoreCreatures=true, ignoreCost=true}) then return end
     
     -- Direct index insertion is faster
@@ -854,14 +837,13 @@ onCreatureDisappear(function(creature)
     TargetBot.Looting.list[listCount + 1] = newEntry
 
     -- Optimized sort with cached player position
-    local sortPos = player:getPosition()
     table.sort(TargetBot.Looting.list, function(a, b)
       -- Calculate distances only once per sort call
       if not a._sortDist then
-        a._sortDist = math.max(math.abs(a.pos.x - sortPos.x), math.abs(a.pos.y - sortPos.y))
+        a._sortDist = math.max(math.abs(a.pos.x - currentPos.x), math.abs(a.pos.y - currentPos.y))
       end
       if not b._sortDist then
-        b._sortDist = math.max(math.abs(b.pos.x - sortPos.x), math.abs(b.pos.y - sortPos.y))
+        b._sortDist = math.max(math.abs(b.pos.x - currentPos.x), math.abs(b.pos.y - currentPos.y))
       end
       return a._sortDist > b._sortDist
     end)

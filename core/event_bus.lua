@@ -142,13 +142,22 @@ end
 -- Throttle monster:appear events — 10 subscribers, expensive per-monster allocation
 local _monsterAppearThrottle = {}
 local MONSTER_APPEAR_THROTTLE_MS = 300
+local _creatureMoveLastEmit, pendingMoves = {}, {}
+
+local function readCreatureId(creature)
+  return creature:getId()
+end
+
+local function safeCreatureId(creature)
+  local ok, id = pcall(readCreatureId, creature)
+  return ok and id or nil
+end
 
 if onCreatureAppear then
   onCreatureAppear(function(creature)
     if _zBurst() then return end
     if creature:isMonster() then
-      local cId = nil
-      pcall(function() cId = creature:getId() end)
+      local cId = safeCreatureId(creature)
       local nowMs3 = now or (g_clock and g_clock.millis and g_clock.millis()) or 0
       if not cId or not _monsterAppearThrottle[cId] or (nowMs3 - _monsterAppearThrottle[cId]) >= MONSTER_APPEAR_THROTTLE_MS then
         if cId then _monsterAppearThrottle[cId] = nowMs3 end
@@ -165,6 +174,10 @@ end
 
 if onCreatureDisappear then
   onCreatureDisappear(function(creature)
+    local id = safeCreatureId(creature)
+    if id and (not pendingMoves[id] or pendingMoves[id].creature == creature) then
+      pendingMoves[id], _creatureMoveLastEmit[id] = nil, nil
+    end
     if _zBurst() then return end
     if creature:isMonster() then
       EventBus.emit("monster:disappear", creature)
@@ -188,7 +201,6 @@ local KillTracker = KillTracker or {}
 
 -- Clean up old throttle tables periodically
 local _cleanupCounter = 0
-local _creatureMoveLastEmit = {}
 local function cleanupThrottleTables()
   local nowMs = now or (g_clock and g_clock.millis and g_clock.millis()) or 0
   -- Prune throttle tables every ~10 calls (every ~5s at 500ms interval)
@@ -221,8 +233,7 @@ if onCreatureHealthPercentChange then
 
     if creature:isMonster() then
       -- Throttle monster:health — 9 subscribers, expensive work
-      local cId = nil
-      pcall(function() cId = creature:getId() end)
+      local cId = safeCreatureId(creature)
       local isKill = percent <= 0 and oldPercent > 0
       if isKill or not cId or not _monsterHealthThrottle[cId] or (nowMs2 - _monsterHealthThrottle[cId]) >= MONSTER_HEALTH_THROTTLE_MS then
         if cId then _monsterHealthThrottle[cId] = nowMs2 end
@@ -274,6 +285,7 @@ local _zCooldown = 150  -- ponytail: duplicated from zchange_guard.lua
 if onPlayerPositionChange then
   onPlayerPositionChange(function(newPos, oldPos)
     if newPos and oldPos and newPos.z ~= oldPos.z then
+      pendingMoves, _creatureMoveLastEmit = {}, {}
       _zSet(oldPos, newPos)
       EventBus.emit("player:z_change", newPos, oldPos)
       schedule(_zCooldown + 50, function()
@@ -562,28 +574,34 @@ end
 
 -- Creature walk events
 local CREATURE_MOVE_THROTTLE_MS = 100
+
+local function walkClock()
+  return now or (g_clock and g_clock.millis and g_clock.millis()) or (os.time() * 1000)
+end
+
 if onWalk then
   onWalk(function(creature, oldPos, newPos)
     if _zBlocked then return end
     EventBus.emit("creature:walk", creature, oldPos, newPos)
-    -- Throttle creature:move — 14 subscribers, fires every walk step
-    local cId = nil
-    pcall(function() cId = creature:getId() end)
-    local nowMs5 = now or (g_clock and g_clock.millis and g_clock.millis()) or 0
-    if not cId or not _creatureMoveLastEmit[cId] or (nowMs5 - _creatureMoveLastEmit[cId]) >= CREATURE_MOVE_THROTTLE_MS then
-      if cId then _creatureMoveLastEmit[cId] = nowMs5 end
+    local id = safeCreatureId(creature)
+    local time = walkClock()
+    local last = _creatureMoveLastEmit[id]
+    local pending = pendingMoves[id]
+    if pending then
+      pending.creature, pending.oldPos = creature, oldPos
+    elseif not last or time < last or time - last >= CREATURE_MOVE_THROTTLE_MS then
+      if id then _creatureMoveLastEmit[id] = time end
       EventBus.emit("creature:move", creature, oldPos)
-    elseif cId then
-      _creatureMovePending = _creatureMovePending or {}
-      _creatureMovePending[cId] = {creature = creature, oldPos = oldPos}
-      schedule(CREATURE_MOVE_THROTTLE_MS, function()
-        local pending = _creatureMovePending and _creatureMovePending[cId]
-        if pending then
-          _creatureMovePending[cId] = nil
-          _creatureMoveLastEmit[cId] = now or (os.time() * 1000)
-          EventBus.emit("creature:move", pending.creature, pending.oldPos)
-        end
-      end)
+    else
+      local function flush()
+        local current = pendingMoves[id]
+        if not current or current.flush ~= flush then return end
+        pendingMoves[id] = nil
+        _creatureMoveLastEmit[id] = walkClock()
+        EventBus.emit("creature:move", current.creature, current.oldPos)
+      end
+      pendingMoves[id] = {creature = creature, oldPos = oldPos, flush = flush}
+      schedule(CREATURE_MOVE_THROTTLE_MS - (time - last), flush)
     end
     if creature:isMonster() then
       EventBus.emit("monster:walk", creature, oldPos, newPos)

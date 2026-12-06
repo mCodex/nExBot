@@ -176,7 +176,7 @@ setmetatable(ACL, {
   __index = function(t, key)
     if not adapterLoaded then loadAdapter() end
     if adapter and adapter[key] ~= nil then
-      rawset(t, key, adapter[key])   -- cache for next access
+      t[key] = adapter[key]
       return adapter[key]
     end
     return nil
@@ -221,5 +221,9 @@ end
 
 -- Auto-detect on load
 detectClient()
+
+if nExBot then
+  nExBot.acl = ACL
+end
 
 return ACL

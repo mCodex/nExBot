@@ -1523,25 +1523,21 @@ function MonsterAI.updateAll()
 
   local creatures = BotCore.Creatures.getNearby(8) or {}
 
-  if not creatures then
-    return
-  end
-
   local processed = 0
   local skipped = 0
-  local vaParams = MonsterAI.VolumeAdaptation and MonsterAI.VolumeAdaptation.getParams() or {}
-  local maxPerCycle = vaParams.maxTrackedPerCycle or 10
+  local vaParams = MonsterAI.VolumeAdaptation and MonsterAI.VolumeAdaptation.getParams()
+  local maxPerCycle = vaParams and vaParams.maxTrackedPerCycle or 10
   
   for i = 1, #creatures do
+    if processed >= maxPerCycle and not MonsterAI.VolumeAdaptation then break end
     local creature = creatures[i]
     -- Use safe checks instead of direct creature method calls
     if creature and isValidAliveMonster(creature) then
-      local id = safeGetId(creature)
-      
       -- Volume-based load balancing: in high load, skip some monsters per cycle
       local shouldProcess = true
-      if MonsterAI.VolumeAdaptation and MonsterAI.VolumeAdaptation.shouldProcessMonster and id then
-        shouldProcess = MonsterAI.VolumeAdaptation.shouldProcessMonster(id)
+      if MonsterAI.VolumeAdaptation and MonsterAI.VolumeAdaptation.shouldProcessMonster then
+        local id = safeGetId(creature)
+        if id then shouldProcess = MonsterAI.VolumeAdaptation.shouldProcessMonster(id) end
       end
       
       -- Also respect max per cycle limit
@@ -1550,10 +1546,7 @@ function MonsterAI.updateAll()
       end
       
       if shouldProcess then
-        local ok, err = pcall(function() MonsterAI.Tracker.update(creature) end)
-        if not ok then
-          -- Tracker.update failed (silent)
-        end
+        pcall(function() MonsterAI.Tracker.update(creature) end)
         processed = processed + 1
       else
         skipped = skipped + 1

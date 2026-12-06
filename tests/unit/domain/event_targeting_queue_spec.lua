@@ -60,7 +60,6 @@ describe("EventTargeting creature queue", function()
     env.EventTargeting.TargetAcquisition.processCreature = function(creature)
       processed[#processed + 1] = creature:getId()
     end
-    env.EventTargeting.TargetAcquisition.processPending = noop
     env.EventTargeting.CombatCoordinator.checkCombatStatus = noop
   end)
 
@@ -95,6 +94,36 @@ describe("EventTargeting creature queue", function()
     assert.same({200}, processed)
     runTick()
     assert.same({200, 100}, processed)
+  end)
+
+  it("checks only paths that can beat a reachable pending target, keeping ties in arrival order", function()
+    local acquisition = env.EventTargeting.TargetAcquisition
+    local creatures, checked, selected = {}, {}, nil
+    env.now = 1 -- enqueue during the acquisition cooldown
+    for id = 1, 40 do
+      local creature = {
+        isDead = function(self) return self.dead end,
+        getPosition = function() return {x = playerPosition.x + 2, y = id, z = playerPosition.z} end,
+      }
+      creatures[id] = creature
+      acquisition.evaluateTarget(creature, id == 3 and 38 or 40 - id, {})
+    end
+    env.EventTargeting.PathValidator.validate = function(_, pos)
+      checked[#checked + 1] = pos.y
+      return nil, 0, pos.y ~= 1
+    end
+    acquisition.evaluateTarget = function(creature) selected = creature end
+    env.now = 320
+    acquisition.processPending()
+    assert.equals(creatures[2], selected)
+    assert.same({1, 2}, checked)
+
+    creatures[2].dead = true
+    checked = {}
+    env.now = 640
+    acquisition.processPending()
+    assert.equals(creatures[3], selected)
+    assert.same({1, 3}, checked)
   end)
 
   it("discards pending arrivals across disable, floor change and relogin", function()

@@ -1447,6 +1447,18 @@ function refreshWaste()
     end
 end
 
+local wasteRefreshPending = false
+
+local function scheduleWasteRefresh()
+  if wasteRefreshPending then return end
+
+  wasteRefreshPending = true
+  schedule(50, function()
+    wasteRefreshPending = false
+    refreshWaste()
+  end)
+end
+
 -- loot analyzer
 -- adding
 local containers = CaveBot.GetLootContainers()
@@ -1494,59 +1506,59 @@ end)
 local ammo = {16143, 763, 761, 7365, 3448, 762, 21470, 7364, 14251, 3447, 3449, 15793, 25757, 774, 35901, 6528, 7363, 3450, 16141, 25758, 14252, 3446, 16142, 35902}
 onContainerUpdateItem(function(container, slot, item, oldItem)
   local id = item:getId()
-  if not table.find(ammo, id) then return end
-  local newCount = item:getCount()
-  local oldCount = oldItem:getCount()
-  local name = item:getMarketData().name
+  if not oldItem or oldItem:getId() ~= id or not table.find(ammo, id) then return end
 
-  if oldCount - newCount == 1 then
+  if oldItem:getCount() - item:getCount() == 1 then
+    local marketData = item:getMarketData()
+    if not marketData or not marketData.name then return end
+
+    local name = marketData.name
     if not usedItems[id] then
       usedItems[id] = { count = 1, name = name}
     else
       usedItems[id].count = usedItems[id].count + 1
     end
-    refreshWaste()
+    scheduleWasteRefresh()
   end
 end)
 
 -- waste
-local regex3 = [[\d ([a-z A-Z]*)s...]]
 local lackOfData = {}
-onTextMessage(function(mode, text)
-  text = text:lower()
-  if not text:find("using one of") then return end
+local function recordSupplyUse(mode, text)
+  local amountText, name = text:lower():match("using one of (%d+) ([a-z][a-z %-]*)")
+  local amount = tonumber(amountText)
+  if not amount or not name then return end
 
-  local amount = getFirstNumberInText and getFirstNumberInText(text)
-  local re = regexMatch(text, regex3)
-  local name = re[1][2]
+  name = name:gsub("%s+$", "")
+  if not WasteItems[name] then
+    name = name:gsub("s$", "")
+  end
+
   local id = WasteItems[name]
 
   if not id then
 
     if not lackOfData[name] then
       lackOfData[name] = true
-      print("[Analyzer] no data for item: "..name.. "inside items.lua -> WasteItems")
+      print("[Analyzer] No WasteItems entry for: " .. name)
     end
 
     return
   end
 
-  if not useData[name] then
-    useData[name] = amount
+  local previousAmount = useData[name]
+  useData[name] = amount
+  if previousAmount ~= amount + 1 then return end
+
+  if not usedItems[id] then
+    usedItems[id] = { count = 1, name = name }
   else
-    if math.abs(useData[name]-amount) == 1 then
-      useData[name] = amount
-      if not usedItems[id] then
-        usedItems[id] = { count = 1, name = name}
-      else
-        usedItems[id].count = usedItems[id].count + 1
-      end
-    else
-      useData[name] = amount
-    end
-    refreshWaste()
+    usedItems[id].count = usedItems[id].count + 1
   end
-end)
+  scheduleWasteRefresh()
+end
+onTextMessage(recordSupplyUse)
+
 function bottingStats()
   lootWorth = 0
   wasteWorth = 0

@@ -2,10 +2,21 @@
 -- Characterization tests for EventBus (core dispatch logic)
 
 describe("EventBus", function()
-  local bus
+  local bus, env, walk, disappear, playerMove, timers
 
   before_each(function()
-    local env = setmetatable({macro = function() end, warn = function() end}, {__index = _G})
+    timers = {}
+    env = setmetatable({
+      now = 1000,
+      macro = function() end,
+      warn = function() end,
+      onWalk = function(callback) walk = callback end,
+      onCreatureDisappear = function(callback) disappear = callback end,
+      onPlayerPositionChange = function(callback) playerMove = callback end,
+      schedule = function(delay, callback)
+        timers[#timers + 1] = {due = env.now + delay, run = callback}
+      end,
+    }, {__index = _G})
     local module
     if setfenv then
       module = setfenv(assert(loadfile("core/event_bus.lua")), env)
@@ -14,6 +25,81 @@ describe("EventBus", function()
     end
     module()
     bus = env.EventBus
+  end)
+
+  it("keeps one trailing movement per creature while delivering every walk", function()
+    local function monster(id)
+      return {getId = function() return id end, isMonster = function() return true end}
+    end
+    local first, second = monster(1), monster(2)
+    local moves, walked = {}, 0
+    bus.on("creature:move", function(c, previous)
+      moves[#moves + 1] = {c:getId(), previous.x}
+    end)
+    bus.on("monster:walk", function() walked = walked + 1 end)
+
+    for step = 1, 16 do
+      env.now = 1000 + step
+      walk(first, {x = step}, {x = step + 1})
+      walk(second, {x = step}, {x = step + 1})
+    end
+    assert.equals(32, walked)
+    assert.same({{1, 1}, {2, 1}}, moves)
+    assert.equals(2, #timers)
+
+    env.now = timers[1].due + 20
+    walk(first, {x = 17}, {x = 18})
+    for _, timer in ipairs(timers) do timer.run() end
+    assert.same({{1, 1}, {2, 1}, {1, 17}, {2, 16}}, moves)
+    env.now = env.now + 101
+    walk(second, {x = 18}, {x = 19})
+    assert.same({2, 18}, moves[#moves])
+    assert.equals(2, #timers)
+  end)
+
+  it("delivers unidentifiable walks immediately and admits reentrant movement", function()
+    local monster = {getId = function() return 3 end, isMonster = function() return true end}
+    local missing = {isMonster = monster.isMonster}
+    local positions = {}
+    bus.on("creature:move", function(c, previous)
+      positions[#positions + 1] = previous.x
+      if previous.x == 3 then walk(c, {x = 4}, {x = 5}) end
+    end)
+    walk(missing, {x = 1}, {})
+    walk(missing, {x = 1}, {})
+    walk(monster, {x = 2}, {})
+    env.now = env.now + 20
+    walk(monster, {x = 3}, {})
+    assert.equals(1100, timers[1].due)
+    env.now = timers[1].due
+    timers[1].run()
+    assert.equals(2, #timers)
+    env.now = timers[2].due
+    timers[2].run()
+    assert.same({1, 1, 2, 3, 4}, positions)
+  end)
+
+  it("discards deferred moves after a disappearance or floor change, including reused ids", function()
+    local function monster()
+      return {getId = function() return 42 end, isMonster = function() return true end}
+    end
+    local old, fresh = monster(), monster()
+    local seen = {}
+    bus.on("creature:move", function(_, n) seen[#seen + 1] = n end)
+    walk(old, 1, 2)
+    walk(old, 2, 3)
+    disappear(old)
+    walk(fresh, 3, 4)
+    walk(fresh, 4, 5)
+    disappear(old)
+    timers[1].run()
+    timers[2].run()
+    assert.same({1, 3, 4}, seen)
+    walk(fresh, 5, 6)
+    playerMove({z = 8}, {z = 7})
+    walk(fresh, 6, 7)
+    timers[3].run()
+    assert.same({1, 3, 4, 6}, seen)
   end)
 
   it("keeps dispatch stable when handlers unsubscribe and subscribe during emission", function()

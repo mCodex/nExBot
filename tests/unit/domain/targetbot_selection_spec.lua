@@ -130,6 +130,28 @@ describe("TargetBot selection from live creatures", function()
     assert.equals(1, rankings[2].current)
   end)
 
+  it("reads candidate eligibility and position once per ranking pass", function()
+    local classified, positioned = 0, 0
+    env.nExBot.target_pathfinding.isTargetableCreature = function(c)
+      classified = classified + 1
+      return not c:isDead()
+    end
+    for id = 1, 24 do
+      local c = creature(id, true)
+      c.getPosition = function()
+        positioned = positioned + 1
+        return {x = 101, y = 100, z = 7}
+      end
+      visible[id] = c
+    end
+    local best, count = env.TargetBot.__internals.recalculateBestTarget()
+    assert.equals(24, best.creature.id)
+    assert.equals(24, count)
+    assert.equals(24, pathCalls)
+    assert.equals(24, classified)
+    assert.equals(24, positioned)
+  end)
+
   it("preserves the IPC fallback when native ranking is unavailable and honors native no-target", function()
     visible[1], visible[2] = creature(1, true), creature(2, true)
     local recalc = env.TargetBot.__internals.recalculateBestTarget

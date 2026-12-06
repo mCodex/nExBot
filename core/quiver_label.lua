@@ -1,21 +1,16 @@
--- Safe access to inventory window
-local game_inventory = modules and modules.game_inventory
-local inventoryWindow = game_inventory and game_inventory.inventoryWindow
+local function getQuiverLabel()
+  local inventory = modules and modules.game_inventory
+  if not inventory then return end
 
-if not inventoryWindow then
-  print("[QuiverLabel] Inventory window not available, skipping quiver label")
-  return
-end
+  local quiverSlot
+  if inventory.inventoryWindow then
+    quiverSlot = inventory.inventoryWindow:recursiveGetChildById('slot5')
+  elseif inventory.getSlot5 then
+    quiverSlot = inventory.getSlot5()
+  end
+  if not quiverSlot then return end
 
-local quiverSlot = inventoryWindow:recursiveGetChildById('slot5')
-if not quiverSlot then
-  print("[QuiverLabel] Quiver slot not found")
-  return
-end
-
-local label = quiverSlot.count
-
-label = label or g_ui.loadUIFromString([[
+  return quiverSlot:getChildById('count') or g_ui.loadUIFromString([[
 Label
   id: count
   color: #bfbfbf
@@ -28,13 +23,17 @@ Label
   margin-left: 3
   text:
 ]], quiverSlot)
+end
 
 function getQuiverAmount()
     -- old tibia
     if g_game.getClientVersion() < 1000 then return end
 
-    local isQuiverEquipped = getRight() and getRight():isContainer() or false
-    local quiver = isQuiverEquipped and getContainerByItem(getRight():getId())
+    local label = getQuiverLabel()
+    if not label then return end
+
+    local rightItem = getRight()
+    local quiver = rightItem and rightItem:isContainer() and getContainerByItem(rightItem:getId())
     local count = 0
 
     if quiver then
@@ -48,6 +47,12 @@ function getQuiverAmount()
     return label:setText(count)
 end
 getQuiverAmount()
+
+if onInventoryChange then
+    onInventoryChange(function(_, slot)
+        if slot == 5 then getQuiverAmount() end
+    end)
+end
 
 onContainerOpen(function(container, previousContainer)
     getQuiverAmount()

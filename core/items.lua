@@ -1333,6 +1333,7 @@ LootItems = {
 }
 
 WasteItems = {
+    ["brown mushroom"] = 3725,
     -- supplies
     ["mana potion"] = 268,
     ["strong mana potion"] = 237,

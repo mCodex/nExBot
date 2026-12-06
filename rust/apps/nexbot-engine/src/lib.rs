@@ -109,6 +109,10 @@ pub enum ClientFrame {
         #[serde(default)]
         echo: bool,
     },
+    AutonomyAdvice {
+        sequence: u32,
+        candidates: Vec<(u16, i32)>,
+    },
     SupplyRefill {
         sequence: u32,
         stock: Vec<(u16, u32, u32)>,
@@ -164,12 +168,19 @@ pub enum ServerFrame {
     Ready {
         proof: String,
         protocol: u8,
+        worker_version: &'static str,
         cave_shadow: bool,
         heal_timing: bool,
         target_shadow: bool,
+        creature_moves: bool,
         container_metrics: bool,
         loot_analytics: bool,
         supply_refill: bool,
+        autonomy_advice: bool,
+    },
+    AutonomySuggestion {
+        observation: u32,
+        selected: u16,
     },
     SupplyRefillPlan {
         observation: u32,
@@ -404,6 +415,27 @@ impl Session {
                 }
                 Ok(None)
             }
+            ClientFrame::AutonomyAdvice {
+                sequence,
+                candidates,
+            } => {
+                self.advance(sequence)?;
+                self.position.ok_or(SessionError::Sequence)?;
+                if !(2..=24).contains(&candidates.len())
+                    || candidates.iter().any(|&(id, _)| id == 0)
+                {
+                    return Err(SessionError::InvalidFrame);
+                }
+                let selected = candidates
+                    .into_iter()
+                    .min_by_key(|&(_, score)| score)
+                    .ok_or(SessionError::InvalidFrame)?
+                    .0;
+                Ok(Some(ServerFrame::AutonomySuggestion {
+                    observation: sequence,
+                    selected,
+                }))
+            }
             ClientFrame::SupplyRefill { sequence, stock } => {
                 self.advance(sequence)?;
                 self.position.ok_or(SessionError::Sequence)?;
@@ -593,12 +625,15 @@ impl Session {
         Ok(Some(ServerFrame::Ready {
             proof,
             protocol: PROTOCOL,
+            worker_version: env!("CARGO_PKG_VERSION"),
             cave_shadow: self.preview.is_none() && path_probe,
             heal_timing: true,
             target_shadow: true,
+            creature_moves: false,
             container_metrics: true,
             loot_analytics: true,
             supply_refill: true,
+            autonomy_advice: true,
         }))
     }
 

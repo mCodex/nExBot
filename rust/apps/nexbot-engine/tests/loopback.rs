@@ -1,13 +1,14 @@
 use std::{
     fs,
-    path::PathBuf,
+    net::TcpStream,
+    path::{Path, PathBuf},
     process::{Child, Command},
     thread,
     time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
-use tungstenite::{Message, client::IntoClientRequest, connect};
+use tungstenite::{Message, WebSocket, client, client::IntoClientRequest, connect};
 
 fn spawn(suffix: &str, goal: Option<[&str; 3]>) -> (Child, PathBuf, String, String, String) {
     let path = std::env::temp_dir().join(format!(
@@ -79,7 +80,9 @@ fn engine_accepts_only_the_rendezvous_and_completes_a_native_probe_reply() {
     assert_eq!(ready["type"], "ready");
     assert_eq!(ready["proof"], proof);
     assert_eq!(ready["protocol"], 1);
+    assert_eq!(ready["worker_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(ready["heal_timing"], true);
+    assert_eq!(ready["creature_moves"], false);
 
     assert!(matches!(client.read().unwrap(), Message::Pong(_)));
 
@@ -233,63 +236,149 @@ fn preview_process_reuses_the_native_route_and_reports_a_blocked_step() {
     assert!(!path.exists());
 }
 
+struct Service {
+    engine: Child,
+    dir: PathBuf,
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = self.engine.kill();
+        let _ = self.engine.wait();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn connect_service(path: &Path, previous: &mut String) -> WebSocket<TcpStream> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let offer = loop {
+        if let Ok(text) = fs::read_to_string(path)
+            && text.ends_with('\n')
+            && text.lines().count() == 3
+            && text != *previous
+        {
+            break text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "service did not advertise a fresh offer"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    let mut lines = offer.lines();
+    let port = lines.next().unwrap().parse::<u16>().unwrap();
+    let token = lines.next().unwrap();
+    let proof = lines.next().unwrap();
+    if let Some(previous_token) = previous.lines().nth(1) {
+        assert!(token != previous_token, "service reused an offer token");
+    }
+
+    let stream = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let (mut socket, _) = client(format!("ws://127.0.0.1:{port}/"), stream).unwrap();
+    let ready = exchange(
+        &mut socket,
+        json!({
+            "type": "hello", "protocol": 1, "bridge_version": env!("CARGO_PKG_VERSION"),
+            "path_probe": true, "token": token
+        }),
+    );
+    assert_eq!(ready["type"], "ready");
+    assert_eq!(ready["protocol"], 1);
+    assert!(
+        ready["proof"] == proof,
+        "service did not prove possession of the current offer"
+    );
+    *previous = offer;
+    socket
+}
+
+fn exchange(socket: &mut WebSocket<TcpStream>, frame: Value) -> Value {
+    socket.send(Message::text(frame.to_string())).unwrap();
+    serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap()
+}
+
+fn snapshot(socket: &mut WebSocket<TcpStream>, x: i32) {
+    let probe = exchange(
+        socket,
+        json!({
+            "type": "snapshot", "sequence": 1, "position": {"x": x, "y": 100, "z": 7}
+        }),
+    );
+    assert_eq!(probe["type"], "probe");
+    assert_eq!(probe["id"], 1);
+    assert_eq!(probe["destination"], json!({"x": x + 1, "y": 100, "z": 7}));
+}
+
+fn loot(socket: &mut WebSocket<TcpStream>, sequence: u32, monster: &str, reports: u32) {
+    let reply = exchange(
+        socket,
+        json!({
+            "type": "loot_report", "sequence": sequence, "monster": monster, "nonempty": true
+        }),
+    );
+    assert_eq!(reply["type"], "loot_summary");
+    assert_eq!(reply["monster"], monster);
+    assert_eq!(
+        reply["total"],
+        json!({"reports": reports, "nonempty": reports})
+    );
+    assert_eq!(reply["monster_total"], reply["total"]);
+}
+
 #[test]
-fn service_recovers_a_stale_session_and_advertises_again_after_disconnect() {
-    let dir = std::env::temp_dir().join(format!("nexbot-service-{}", std::process::id()));
+fn service_isolates_sessions_and_reuses_a_slot_after_disconnect() {
+    let dir = std::env::temp_dir().join(format!("nexbot service {}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let path = dir.join("rust-service-session");
     fs::write(&path, "stale").unwrap();
-    let mut engine = Command::new(env!("CARGO_BIN_EXE_nexbot-engine"))
+    let engine = Command::new(env!("CARGO_BIN_EXE_nexbot-engine"))
         .arg("serve")
         .arg(&dir)
         .spawn()
         .unwrap();
+    let _service = Service { engine, dir };
+
     let mut previous = String::new();
-    for _ in 0..2 {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let contents = loop {
-            if let Ok(text) = fs::read_to_string(&path)
-                && text.lines().count() == 3
-                && text.ends_with('\n')
-                && text != previous
-            {
-                break text;
-            }
-            assert!(Instant::now() < deadline && engine.try_wait().unwrap().is_none());
-            thread::sleep(Duration::from_millis(20));
-        };
-        let (mut socket, _) = connect(format!(
-            "ws://127.0.0.1:{}/",
-            contents.lines().next().unwrap()
-        ))
+    let mut clients: Vec<_> = (0..8)
+        .map(|_| connect_service(&path, &mut previous))
+        .collect();
+    assert!(
+        !path.exists(),
+        "service advertised beyond the eight-session limit"
+    );
+    assert_eq!(
+        fs::read_to_string(path.with_file_name("rust-worker-version")).unwrap(),
+        concat!(env!("CARGO_PKG_VERSION"), "\n")
+    );
+    let duplicate = Command::new(env!("CARGO_BIN_EXE_nexbot-engine"))
+        .arg("serve")
+        .arg(path.parent().unwrap())
+        .output()
         .unwrap();
-        let mut lines = contents.lines().skip(1);
-        socket
-            .send(Message::text(
-                json!({
-                    "type": "hello", "protocol": 1, "bridge_version": env!("CARGO_PKG_VERSION"),
-                    "path_probe": true, "token": lines.next().unwrap()
-                })
-                .to_string(),
-            ))
-            .unwrap();
-        let ready: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
-        assert_eq!(ready["type"], "ready");
-        assert_eq!(ready["protocol"], 1);
-        assert_eq!(ready["proof"], lines.next().unwrap());
-        assert!(!path.exists());
-        let duplicate = Command::new(env!("CARGO_BIN_EXE_nexbot-engine"))
-            .arg("serve")
-            .arg(&dir)
-            .output()
-            .unwrap();
-        assert!(!duplicate.status.success());
-        socket.close(None).unwrap();
-        previous = contents;
+    assert!(!duplicate.status.success());
+
+    for (index, socket) in clients.iter_mut().enumerate() {
+        snapshot(socket, 60 + i32::try_from(index).unwrap());
+        loot(socket, 2, &format!("monster-{index}"), 1);
     }
-    engine.kill().unwrap();
-    engine.wait().unwrap();
-    fs::remove_dir_all(dir).unwrap();
+    drop(clients.pop().unwrap());
+    let mut reconnected = connect_service(&path, &mut previous);
+    snapshot(&mut reconnected, 77);
+    loot(&mut reconnected, 2, "monster-7", 1);
+
+    for (index, socket) in clients.iter_mut().enumerate() {
+        loot(socket, 3, &format!("monster-{index}"), 2);
+    }
 }
 
 #[test]

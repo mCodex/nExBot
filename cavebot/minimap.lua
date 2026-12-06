@@ -1,5 +1,6 @@
 -- Safe access to minimap widget
-local minimap = modules and modules.game_minimap and modules.game_minimap.minimapWidget
+local gameMinimap = modules and modules.game_minimap
+local minimap = gameMinimap and (gameMinimap.minimapWidget or (gameMinimap.getMiniMapUi and gameMinimap.getMiniMapUi()))
 
 -- Early exit if minimap not available
 if not minimap then
@@ -36,7 +37,13 @@ local function safeAddCaveBotWaypoint(x, y, z)
   end
 end
 
+minimap.nExBotOriginalMouseRelease = minimap.nExBotOriginalMouseRelease or minimap.onMouseRelease
+
 minimap.onMouseRelease = function(widget,pos,button)
+  if button ~= 2 and minimap.nExBotOriginalMouseRelease then
+    return minimap.nExBotOriginalMouseRelease(widget, pos, button)
+  end
+
   if not minimap.allowNextRelease then return true end
   minimap.allowNextRelease = false
 

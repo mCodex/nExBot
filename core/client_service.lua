@@ -16,12 +16,21 @@ local aclLoaded = false
 
 local function loadACL()
   if aclLoaded then return ACL end
-  local status, result = pcall(function() return dofile("/core/acl/init.lua") end)
-  if status and result then
+  local status, result = pcall(function()
+    local acl = nExBot and nExBot.acl
+    if not acl then
+      local loaded = dofile("/core/acl/init.lua")
+      acl = (nExBot and nExBot.acl) or loaded
+    end
+
+    assert(acl, "ACL module did not initialize")
+    acl.init()
+    return acl
+  end)
+  if status then
     ACL = result
-    ACL.init()
   else
-    warn("[ClientService] Failed to load ACL, using direct client access")
+    warn("[ClientService] Using direct client access. ACL initialization failed: " .. tostring(result))
   end
   aclLoaded = true
   return ACL
@@ -93,7 +102,7 @@ local function makeDelegate(methodName, source, default, opts)
       end
     end
     if source == "callback" then
-      local globalFn = rawget(_G, methodName)
+      local globalFn = (_G and _G[methodName]) or loadstring("return " .. methodName)()
       if type(globalFn) == "function" then
         return globalFn(...)
       end
@@ -104,7 +113,7 @@ local function makeDelegate(methodName, source, default, opts)
         local cb = acl.callbacks and acl.callbacks[methodName]
         if type(cb) == "function" then return cb(...) end
       end
-      local globalFn = rawget(_G, methodName)
+      local globalFn = (_G and _G[methodName]) or loadstring("return " .. methodName)()
       if type(globalFn) == "function" then return globalFn(...) end
     end
     return default

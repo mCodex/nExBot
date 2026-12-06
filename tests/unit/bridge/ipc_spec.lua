@@ -83,6 +83,84 @@ describe("Rust bridge", function()
     state.handlers.onMessage("{}")
   end
 
+  it("negotiates optional advice and discards unmatched, expired and offline replies", function()
+    env.modules = {game_bot = {}}
+    env.g_clock.realMillis = function() return state.clock or 0 end
+    local selected
+    local observation = {candidates = {{id = 1, score = 8}, {id = 2, score = 1}}}
+    local callback = function(id) selected = id end
+    start()
+    local bot = env.modules.game_bot
+    assert.is_false(bot.autonomyRustAvailable())
+    receive({type = "ready", protocol = 1, proof = serverProof, autonomy_advice = true})
+    assert.is_true(bot.autonomyRustAvailable())
+    assert.is_true(bot.requestAutonomyRustAdvice("regroup", observation, callback))
+    local healSelected, skillSelected
+    assert.is_false(bot.autonomyRustAvailable("regroup"))
+    assert.is_true(bot.requestAutonomyRustAdvice("heal", observation, function(id) healSelected = id end))
+    assert.is_true(bot.requestAutonomyRustAdvice("skills", observation, function(id) skillSelected = id end))
+    assert.is_false(bot.requestAutonomyRustAdvice("skills", observation, callback))
+    receive({type = "autonomy_suggestion", observation = 4, selected = 1})
+    receive({type = "autonomy_suggestion", observation = 3, selected = 2})
+    assert.equals(1, skillSelected)
+    assert.equals(2, healSelected)
+    assert.same({type = "autonomy_advice", sequence = 2, candidates = {{1, 8}, {2, 1}}}, state.sent[3])
+    receive({type = "autonomy_suggestion", observation = 3, selected = 2})
+    assert.is_nil(selected)
+    receive({type = "autonomy_suggestion", observation = 2, selected = 2})
+    assert.equals(2, selected)
+
+    selected, state.clock = nil, 350
+    assert.is_true(bot.requestAutonomyRustAdvice("heal", observation, callback))
+    state.clock = 700
+    receive({type = "autonomy_suggestion", observation = 5, selected = 1})
+    assert.is_nil(selected)
+    env.storage = {rustAutonomyAssist = false}
+    assert.is_false(bot.requestAutonomyRustAdvice("heal", observation, callback))
+    state.handlers.onClose()
+    assert.is_false(bot.autonomyRustAvailable())
+  end)
+
+  it("shows the authenticated worker version below the bot version and clears it on disconnect", function()
+    local labels = {}
+    local readFileContents = env.g_resources.readFileContents
+    local installedVersion = "5.0.0-alpha.1\n"
+    env.g_resources.readFileContents = function(path)
+      if path == env.configDir .. "/rust-worker-version" then return installedVersion end
+      return readFileContents(path)
+    end
+    env.nExBot = {version = "5.0.0"}
+    env.UI = {
+      Label = function(text)
+        local label = {
+          text = text,
+          setText = function(self, value) self.text = value end,
+          setTooltip = function(self, value) self.tooltip = value end,
+        }
+        labels[#labels + 1] = label
+        return label
+      end,
+      Button = function() end,
+      Separator = function() end,
+    }
+    assert(loadfile("core/main.lua", "t", env))()
+    assert.equals("nExBot v5.0.0", labels[1].text)
+    assert.equals("Rust worker v5.0.0-alpha.1", labels[2].text)
+    assert.matches("not connected", labels[2].tooltip)
+    start()
+    receive({type = "ready", protocol = 1, proof = serverProof, worker_version = "5.1.2-beta.3"})
+    assert.equals("Rust worker v5.1.2-beta.3", labels[2].text)
+    state.handlers.onClose()
+    assert.equals("Rust worker v5.0.0-alpha.1", labels[2].text)
+    table.remove(state.pending, 1)()
+    state.handlers.onOpen()
+    receive({type = "ready", protocol = 1, proof = serverProof})
+    assert.equals("Rust worker version unknown", labels[2].text)
+    installedVersion = "invalid version\n"
+    state.handlers.onClose()
+    assert.equals("Rust worker offline", labels[2].text)
+  end)
+
   it("reports local heal dispatch and the matching player's spell echo separately", function()
     env.storage = {rustHealTiming = true}
     env.player = {getName = function() return "Healer" end}
@@ -202,7 +280,7 @@ describe("Rust bridge", function()
 
   it("compares shadow targets and rejects a reply after a candidate moves", function()
     start()
-    receive({ type = "ready", protocol = 1, proof = serverProof, target_shadow = true })
+    receive({ type = "ready", protocol = 1, proof = serverProof, target_shadow = true, creature_moves = false })
     local candidates = {
       { id = 10, position = { x = 101, y = 100, z = 7 }, priority = 1200, hp = 40, cost = 2, sight = true },
     }
@@ -216,6 +294,7 @@ describe("Rust bridge", function()
     env.RustBridge.targetShadow(candidates, 10, 10)
     local creature = { getId = function() return 10 end }
     state.creatureMove(creature, { x = 102, y = 100, z = 7 })
+    assert.equals(0, #state.pending)
     receive({ type = "target_comparison", observation = 3, selected = 10, suggested = 10 })
     assert.same({ samples = 1, matches = 1, stale = 1, lastRoundTripMs = 15 }, env.RustBridge.targetStats)
   end)
@@ -223,7 +302,7 @@ describe("Rust bridge", function()
   it("uses Rust ranking only for a fresh, identical, opt-in snapshot", function()
     env.storage = {rustTargetRanking = true}
     start()
-    receive({type = "ready", protocol = 1, proof = serverProof, target_shadow = true})
+    receive({type = "ready", protocol = 1, proof = serverProof, target_shadow = true, creature_moves = false})
     local first = {id = 10, position = {x = 101, y = 100, z = 7}, priority = 1200, hp = 40, cost = 2, sight = true}
     local second = {id = 11, position = {x = 100, y = 101, z = 7}, priority = 1200, hp = 40, cost = 1, sight = true}
     env.RustBridge.targetShadow({first, second}, 10, 10)
@@ -241,6 +320,13 @@ describe("Rust bridge", function()
     }, 10))
     state.clock = 200
     assert.is_nil(env.RustBridge.rankedTarget({second, first}, 10))
+    state.clock = 201
+    env.RustBridge.targetShadow({first, second}, 10, 10)
+    receive({type = "target_comparison", observation = 3, selected = 10, suggested = 11})
+    assert.equals(11, env.RustBridge.rankedTarget({first, second}, 10))
+    state.creatureMove({getId = function() return 11 end}, first.position)
+    assert.is_nil(env.RustBridge.rankedTarget({first, second}, 10))
+    assert.equals(0, #state.pending)
   end)
 
   it("samples native firing positions at most once per second", function()
@@ -274,6 +360,23 @@ describe("Rust bridge", function()
     state.pending[2]()
     assert.equals(3, #state.sent)
   end)
+  it("skips unused creature movement and renegotiates it after reconnect", function()
+    start()
+    receive({type = "ready", protocol = 1, proof = serverProof, creature_moves = false})
+    local creature = {getId = function() return 10 end}
+    state.creatureMove(creature, position)
+    assert.equals(0, #state.pending)
+    state.move(position)
+    assert.equals(2, state.sent[3].sequence)
+    state.handlers.onClose()
+    table.remove(state.pending, 1)()
+    state.handlers.onOpen()
+    receive({type = "ready", protocol = 1, proof = serverProof})
+    state.creatureMove(creature, position)
+    table.remove(state.pending, 1)()
+    assert.equals("creature_move", state.sent[6].type)
+    assert.equals(2, state.sent[6].sequence)
+  end)
   it("keeps the newest move for each creature within the same batch", function()
     start()
     receive({ type = "ready", protocol = 1, proof = serverProof })
@@ -305,7 +408,7 @@ describe("Rust bridge", function()
     env.onRemoveThing = env.onAddThing
 
     start()
-    receive({ type = "ready", protocol = 1, proof = serverProof })
+    receive({ type = "ready", protocol = 1, proof = serverProof, creature_moves = false })
     receive({ type = "route_probe", id = 1, origin = position, destination = { x = 102, y = 100, z = 7 } })
     state.pending[1]()
     assert.same({ type = "route_ack", sequence = 2, id = 1, directions = { 1, 1 } }, state.sent[3])
@@ -317,8 +420,9 @@ describe("Rust bridge", function()
     state.pending[3]()
     assert.equals(4, #state.sent)
     blocked = true
-    state.changed(tile)
+    state.creatureMove({getId = function() return 10 end}, nextTile)
     state.pending[4]()
+    assert.equals(4, #state.pending)
     assert.same({ type = "tile", sequence = 4, position = nextTile, walkable = false, ignore_creatures = true }, state.sent[5])
   end)
   it("sends nearby CaveBot goals once when shadow diagnostics are enabled", function()

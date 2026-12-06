@@ -39,7 +39,7 @@ local function createProxy(backend, defaultRet)
         return realFn(...)
       end
       -- Cache in the proxy so __index fires only once per method
-      rawset(proxy, method, wrapper)
+      proxy[method] = wrapper
       return wrapper
     end,
   }

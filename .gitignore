@@ -13,3 +13,5 @@ rust/target/
 /rust-session
 /rust-service.lock
 /rust-service-session
+/.rust-service-session.tmp
+/rust-worker-version
